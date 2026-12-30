@@ -75,6 +75,26 @@ def test_a_whisper_gets_a_clip_of_its_own():
     assert speech.bounds(9.85, 11.15) == (10.0, 11.0)
 
 
+def test_a_faint_sound_does_not_pull_the_next_line_forward():
+    # From a news broadcast: the line at 2.91 used to appear at 1.71.
+    speech = SpeechMap([(2.91, 5.15)], 20.0, [(1.76, 2.72), (2.85, 5.2)])
+    clips = speech.clips()
+
+    assert [pytest.approx(clip) for clip in clips] == [(1.61, 2.815), (2.815, 5.3)]
+    assert [speech.bounds(*clip) for clip in clips] == [(1.76, 2.72), (2.91, 5.15)]
+
+
+@pytest.mark.parametrize(
+    ("sure", "whisper", "expected"),
+    [
+        ([(0, 5), (10, 18)], [(5.2, 9.8)], [(0, 5.1), (5.1, 9.9), (9.9, 18.15)]),
+        ([(12, 18)], [(0, 11.8), (18.2, 30)], [(0, 11.9), (11.9, 18.1), (18.1, 30)]),
+    ],
+)
+def test_a_long_phrase_is_not_cut_inside_a_voice(sure, whisper, expected):
+    assert [pytest.approx(clip) for clip in SpeechMap(sure, 30.0, [*sure, *whisper]).clips()] == expected
+
+
 def test_phrases_for_clip_models_have_a_limit():
     speech = SpeechMap([(0.0, 10.0), (10.6, 25.0)], 30.0)
     clips = speech.clips(longest=15.0)
@@ -131,6 +151,14 @@ def test_the_same_line_over_and_over():
     kept = cleanup.clean(Transcript([*long, *short], duration=40.0)).segments
 
     assert [segment.text for segment in kept] == ["それでは次のニュースです。", *["はい。"] * 4]
+
+
+def test_the_same_line_whispered_three_times():
+    # Nothing here is a sure voice, but one does begin before every line.
+    lines = [_said("だいじょうぶだよ", start) for start in (10.0, 14.0, 18.0)]
+    faint = [(10.0, 12.0), (14.0, 16.0), (18.0, 20.0)]
+    assert len(cleanup.clean(Transcript([*lines], 30.0, speech=[], faint_speech=faint)).segments) == 3
+    assert len(cleanup.clean(Transcript([*lines], 30.0, speech=[], faint_speech=[(9.0, 21.0)])).segments) == 1
 
 
 def test_people_do_say_the_same_thing_one_after_the_other():
@@ -391,6 +419,20 @@ def test_a_word_next_to_a_cut_stays_on_its_side():
     assert times.span(10.1, 11.0) == pytest.approx((129.6, 130.2))  # the first word after two minutes of silence
     assert times.span(9.6, 10.6) == pytest.approx((9.6, 10.4))  # the last one before it
     assert times.span(3.0, 3.5) == (3.0, 3.5)
+
+
+def test_the_first_word_after_a_pause_goes_with_its_own_voice(tmp_path):
+    # Something faint went on after the last word, so more of this one lies before the cut than after it.
+    audio = _wav(tmp_path / "a.wav", (10.3, 9000), (19.7, 0), (3, 9000))
+    speech = SpeechMap([(0.0, 10.0), (30.0, 33.0)], 33.0, [(0.0, 10.3), (30.0, 33.0)])
+    times = condense(audio, tmp_path / "short.wav", speech.chunks(), speech)
+
+    assert times.pieces == [(0.0, 0.0, pytest.approx(10.7)), (pytest.approx(10.7), pytest.approx(29.6), pytest.approx(3.4))]
+    assert times.leads == pytest.approx([0.0, 0.4])
+    assert times.span(10.0, 11.35) == pytest.approx((29.6, 30.25))
+    assert times.span(10.0, 10.85) == pytest.approx((10.0, 10.7))
+    # With music in the gap two seconds of it stay, and a word that ends in those belongs to nobody after them.
+    assert TimeMap(times.pieces, [2.0, 2.0]).span(10.0, 11.35) == pytest.approx((10.0, 10.7))
 
 
 def test_a_clip_model_gets_nothing_where_nobody_speaks(fake_faster, monkeypatch):

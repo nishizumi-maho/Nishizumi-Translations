@@ -41,6 +41,20 @@ def test_french_marks_stay_with_their_word(space):
         assert line[0] not in "?!:;»" and line[-1] != "«"
 
 
+@pytest.mark.parametrize(
+    ("text", "lang"),
+    [
+        ('He bowed, said "さようなら" and left the room without looking back even once.', "en"),
+        ("정말 すごい 이야기라고 생각하지 않아요?", "ko"),
+    ],
+)
+def test_a_word_left_in_kana_does_not_make_a_line_japanese(text, lang):
+    lines = wrap(text, lang)
+
+    assert " ".join(lines) == text  # cut at spaces only
+    assert max(map(len, lines)) <= 42
+
+
 def test_a_dash_or_dots_can_begin_a_line():
     assert wrap("– Você vem com a gente hoje? – Não, vou ficar aqui.", "pt-BR")[1].startswith("– Não")
     assert wrap("I thought you were coming… …but I guess you never did.", "en")[1].startswith("…but")

@@ -71,6 +71,13 @@ def os_error_text(exc: OSError) -> str:
     return text
 
 
+def sentence(text: object) -> str:
+    """The same text with a full stop, so that another sentence can follow."""
+
+    said = str(text).strip()
+    return said if said.endswith((".", "!", "?", "…")) else f"{said}."
+
+
 def http_error_text(exc: urllib.error.HTTPError) -> str:
     """What a web service said, not just the status line.
 

@@ -36,13 +36,14 @@ def problems() -> list[Check]:
 
 def _folder() -> Check:
     from .runtime import store
+    from .runtime.manager import manager
 
     folder = store.data_dir()
     free = store.free_space()
     problem = store.unreachable() or (store.validate_location(folder) if folder.exists() else "")
     if problem:
         return Check("Download folder", False, str(folder), problem)
-    detail = f"{folder} · {store.human_size(store.used_space(folder))} used"
+    detail = f"{folder} · {store.human_size(manager.total_size())} used"
     if free:
         detail += f", {store.human_size(free)} free"
     return Check("Download folder", True, detail)
@@ -86,10 +87,10 @@ def _engine() -> Check:
 def _speech_models() -> Check:
     from .runtime.manager import manager
 
-    usable = manager.usable_models()
-    if not usable:
+    ready = manager.ready_models()
+    if not ready:
         return Check("Speech model", False, "none that can run", "Run 'jp2subs setup' to install the recommended one.")
-    return Check("Speech model", True, ", ".join(item.model_alias for item in usable))
+    return Check("Speech model", True, ", ".join(name for name, _label in ready))
 
 
 def _faster_whisper() -> Check:
@@ -134,7 +135,8 @@ def _version(package: str) -> str:
 def report() -> str:
     """Plain text describing this installation. No file names, no keys, no user name."""
 
-    from .runtime.manager import manager
+    from .config import load_config
+    from .runtime.manager import local_model, manager
 
     packaged = "installer" if getattr(sys, "frozen", False) else "source"
     lines = [
@@ -151,7 +153,9 @@ def report() -> str:
     lines += ["", "Components:"]
     lines += [f"  {status.key} {status.version}{' DAMAGED' if status.damaged else ''}".rstrip() for status in installed]
     lines += ["", "Packages: " + ", ".join(f"{name} {_version(name)}" for name in PACKAGES)]
-    return anonymous("\n".join(lines))
+    text = "\n".join(lines)
+    model = load_config().defaults.model_size
+    return anonymous(text.replace(model, "a model from this computer") if local_model(model) else text)
 
 
 def anonymous(text: str) -> str:

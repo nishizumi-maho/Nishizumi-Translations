@@ -96,8 +96,8 @@ class TranscribePage(ScrollPage):
         self._total = 0
         self._worker: PipelineWorker | None = None
         self._current_stage = ""
-        #: Models that could be used when the list was last filled.
-        self._usable = {item.model_alias for item in manager.usable_models()}
+        #: A model that was chosen and cannot run at the moment. The box shows another one meanwhile.
+        self._waiting_for = ""
 
         self._build_banners()
         self._build_sources_card()
@@ -202,8 +202,13 @@ class TranscribePage(ScrollPage):
         self.track_spin.setSpecialValueText("Automatic (the Japanese one)")
         form.addRow("Audio track", self.track_spin)
 
-        self.again_check = QtWidgets.QCheckBox("Listen again even when a transcript of the file is saved")
-        form.addRow("Saved transcripts", self.again_check)
+        self.again_check = QtWidgets.QCheckBox("Listen again")
+        self.translate_again_check = QtWidgets.QCheckBox("Translate again")
+        for box in (self.again_check, self.translate_again_check):
+            box.setToolTip("For the next start only. What was done before in the same way is used again otherwise.")
+        boxes = row_of(self.again_check, self.translate_again_check)
+        boxes.setSpacing(18)
+        form.addRow("Ignore what is saved", boxes)
 
         self.vad_check = QtWidgets.QCheckBox("Skip long stretches without speech")
         form.addRow("Silence", self.vad_check)
@@ -386,20 +391,27 @@ class TranscribePage(ScrollPage):
         """Re-read what is installed: models, translators and what is missing."""
 
         manager.refresh()
-        before, self._usable = self._usable, {item.model_alias for item in manager.usable_models()}
-        wanted = self.model_combo.currentData() or self.cfg.defaults.model_size
-        if catalog.preferred_engine() == catalog.GGML and not str(wanted).startswith("ggml:") and not own_path(wanted):
-            # What was installed a moment ago because the app suggested it is
-            # meant to be used: the same model for the card, or the usual one.
-            suggested = catalog.component(catalog.recommended_model_key())
-            for alias in (f"ggml:{wanted}", suggested.model_alias if suggested else ""):
-                if alias in self._usable - before:
-                    wanted = alias
-                    self._keep_model(alias)
-                    break
-        self._fill_models(wanted)
+        self._fill_models(self._waiting_for or self.model_combo.currentData() or self.cfg.defaults.model_size)
         self._fill_engines()
         self._update_readiness()
+
+    @QtCore.Slot(str)
+    def adopt(self, key: str) -> None:
+        """Use a model that has just been installed, when the app was the one to suggest it.
+
+        That is the chosen model in the format for the graphics card, or the
+        usual one for this computer. Only an installation may change what is
+        chosen: models also turn up because a drive was plugged in.
+        """
+
+        item = catalog.component(key)
+        wanted = str(self._waiting_for or self.model_combo.currentData() or self.cfg.defaults.model_size)
+        if item is None or catalog.preferred_engine() != catalog.GGML or wanted.startswith("ggml:") or own_path(wanted):
+            return
+        if key in (f"ggml:{wanted}", catalog.recommended_model_key()) and item in manager.usable_models():
+            self._keep_model(item.model_alias)
+            self._fill_models(item.model_alias)
+            self._update_readiness()
 
     def _keep_model(self, name: str) -> None:
         self.cfg = load_app_state()
@@ -414,7 +426,7 @@ class TranscribePage(ScrollPage):
         for item in usable:
             combo.addItem(f"{item.name}   ·   {item.engine_label}", item.model_alias)
         own = manager.speech_model(wanted) if wanted not in (DOWNLOAD_MORE, USE_OWN) else None
-        if own and own.name == own_path(wanted):
+        if own and own.name == own_path(wanted) and catalog.can_run(own.engine):
             combo.addItem(f"{Path(wanted).name}   ·   from this computer", wanted)
         found = combo.count() > 0
         if found:
@@ -426,6 +438,10 @@ class TranscribePage(ScrollPage):
         if found and not combo.select(own.name if own else ""):
             combo.select(manager.default_model())
         self._last_model = combo.currentIndex()
+        # Only what somebody chose for certain. The bare names of version 2 stand
+        # for either format, and are shown in the one that runs.
+        chosen = str(wanted).startswith("ggml:") or own_path(str(wanted))
+        self._waiting_for = str(wanted) if chosen and combo.currentData() != wanted else ""
         combo.blockSignals(False)
         self._update_model_hint()
 
@@ -433,9 +449,15 @@ class TranscribePage(ScrollPage):
         name = self.model_combo.currentData()
         item = next((item for item in manager.usable_models() if item.model_alias == name), None)
         text = " ".join(filter(None, (item.summary, item.notes))) if item else ""
-        saved = self.cfg.defaults.model_size
-        if name and saved != name and own_path(saved) and not manager.speech_model(saved):
-            text = f"{saved} is not there any more, so this one is used instead."
+        if name and own_path(self._waiting_for):
+            reason = "cannot run on this system" if manager.speech_model(self._waiting_for) else "is not there any more"
+            text = f"{self._waiting_for} {reason}, so this one is used instead."
+        status = manager.status(self._waiting_for) if self._waiting_for else None
+        if name and status and (status.installed or status.damaged):
+            text = (
+                f"{status.component.name} for graphics cards cannot run at the moment, so this one is used instead. "
+                "The Components page says what is missing."
+            )
         self.model_hint.setText(text)
         self.model_hint.setVisible(bool(text))
 
@@ -443,6 +465,7 @@ class TranscribePage(ScrollPage):
         chosen = self.model_combo.itemData(index)
         if chosen not in (DOWNLOAD_MORE, USE_OWN):
             self._last_model = index
+            self._waiting_for = ""
             self._update_model_hint()
             self._update_readiness()
             return
@@ -474,6 +497,14 @@ class TranscribePage(ScrollPage):
                 self, "Not a model this app can run", f"{path}\n\nIt is neither a CTranslate2 folder nor a ggml file."
             )
             return
+        if not catalog.can_run(found.engine):
+            QtWidgets.QMessageBox.warning(
+                self,
+                "This model cannot run here",
+                "ggml models need whisper.cpp, which the app does not bring along for this system. "
+                "Install it yourself, so that whisper-cli is on the PATH, or use a CTranslate2 folder.",
+            )
+            return
         if found.engine == catalog.GGML and manager.whisper_tools() is None:
             QtWidgets.QMessageBox.information(
                 self, "One more thing to install", "This model needs the graphics card engine from the Components page."
@@ -502,13 +533,13 @@ class TranscribePage(ScrollPage):
             self.engine_hint.setText(engine.description if engine.ready else f"{engine.reason} {engine.description}")
 
     def _update_readiness(self) -> None:
-        missing = manager.missing_required()
+        missing = manager.missing_required(self.model_combo.currentData() or "")
         self.readiness.setVisible(bool(missing))
         if missing:
             names = ", ".join(item.name for item in missing)
+            needed = "This model needs" if manager.is_ready() else "Before the first run you need"
             self.readiness.set_message(
-                store.unreachable()
-                or f"Before the first run you need: {names}. The app downloads and installs it for you."
+                store.unreachable() or f"{needed}: {names}. The app downloads and installs it for you."
             )
         self.run_btn.setEnabled(not missing and not self.is_running)
 
@@ -560,7 +591,6 @@ class TranscribePage(ScrollPage):
 
         self.cfg = load_app_state()
         defaults, translation = self.cfg.defaults, self.cfg.translation
-        self._usable = {item.model_alias for item in manager.usable_models()}
         self._fill_models(defaults.model_size)
         self.romaji_check.setChecked(defaults.romaji)
         self.beside_check.setChecked(self.cfg.app.copy_next_to_video)
@@ -583,7 +613,7 @@ class TranscribePage(ScrollPage):
         """Keep the choices worth having again next time."""
 
         cfg = load_app_state()
-        cfg.defaults.model_size = self.model_combo.currentData() or cfg.defaults.model_size
+        cfg.defaults.model_size = self._waiting_for or self.model_combo.currentData() or cfg.defaults.model_size
         cfg.defaults.subtitle_format = self.format_combo.currentData()
         cfg.defaults.romaji = self.romaji_check.isChecked()
         cfg.app.copy_next_to_video = self.beside_check.isChecked()
@@ -680,6 +710,7 @@ class TranscribePage(ScrollPage):
             compute_type=defaults.compute_type,
             extra_asr_args=parse_extra_args(self.extra_args_edit.toPlainText()),
             transcribe_again=self.again_check.isChecked(),
+            translate_again=self.translate_again_check.isChecked(),
             translate=self.translate_check.isChecked(),
             translate_engine=self.engine_combo.currentData() or "local",
             target_languages=self.selected_languages(),
@@ -707,6 +738,8 @@ class TranscribePage(ScrollPage):
         folders = self._folders(sources)
         self._pending = [self._build_job(source, folder) for source, folder in zip(sources, folders, strict=True)]
         self._total = len(self._pending)
+        for box in (self.again_check, self.translate_again_check):
+            box.setChecked(False)  # it costs time or money, so it has to be asked for every time
         self.results = []
         for source in sources:
             self.queue.set_state(source, "waiting")

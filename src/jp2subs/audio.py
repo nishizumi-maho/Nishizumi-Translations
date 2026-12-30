@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import tempfile
 import wave
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -38,6 +39,10 @@ LEVEL_FILTER = "highpass=f=80,dynaudnorm=f=250:g=15:p=0.9:m=5"
 
 _JAPANESE = {"ja", "jpn", "jp", "japanese"}
 
+#: Formats whose clock may jump. FFmpeg counts from the first stream it is asked
+#: for there, and so forgets that the sound began after the picture.
+_JUMPY = {"mpegts", "mpeg", "ogg"}
+
 
 @dataclass(frozen=True)
 class AudioTrack:
@@ -49,6 +54,8 @@ class AudioTrack:
     language: str = ""
     title: str = ""
     default: bool = False
+    #: Seconds until it begins, where FFmpeg has to be told so.
+    delay: float = 0.0
 
     @property
     def is_japanese(self) -> bool:
@@ -89,7 +96,7 @@ def audio_tracks(path: str | Path) -> list[AudioTrack]:
         "-select_streams",
         "a",
         "-show_entries",
-        "stream=codec_name:stream_tags=language,title:stream_disposition=default",
+        "stream=codec_name,start_time:stream_tags=language,title:stream_disposition=default:format=format_name,start_time",
         "-of",
         "json",
         str(path),
@@ -98,8 +105,11 @@ def audio_tracks(path: str | Path) -> list[AudioTrack]:
         data = json.loads(process.run(command, timeout=60).stdout or "{}")
     except (OSError, ValueError, subprocess.SubprocessError):
         return []
+    whole = data.get("format") or {}
+    begins = _seconds(whole.get("start_time")) if whole.get("format_name") in _JUMPY else None
     tracks = []
     for index, stream in enumerate(data.get("streams") or []):
+        sound = _seconds(stream.get("start_time"))
         tags = {str(k).lower(): str(v) for k, v in (stream.get("tags") or {}).items()}
         tracks.append(
             AudioTrack(
@@ -108,9 +118,17 @@ def audio_tracks(path: str | Path) -> list[AudioTrack]:
                 language=tags.get("language", "").replace("und", ""),
                 title=tags.get("title", ""),
                 default=bool((stream.get("disposition") or {}).get("default")),
+                delay=max(0.0, sound - begins) if sound is not None and begins is not None else 0.0,
             )
         )
     return tracks
+
+
+def _seconds(value: object) -> float | None:
+    try:
+        return float(str(value))
+    except ValueError:  # N/A
+        return None
 
 
 def pick_track(tracks: list[AudioTrack]) -> AudioTrack | None:
@@ -162,18 +180,13 @@ def ingest_media(
     ensure_workdir(workdir)
     audio_out = Path(workdir) / name
 
-    stream = "0:a:0"
-    if track is not None:
-        stream = f"0:a:{track}"
-    else:
-        tracks = audio_tracks(src)
-        chosen = pick_track(tracks)
-        if chosen:
-            stream = f"0:a:{chosen.index}"
-            if len(tracks) > 1:
-                log(f"This file has {len(tracks)} audio tracks. Using {chosen.label}.")
-
-    decode(src, audio_out, stream=stream, level=level, is_cancelled=is_cancelled)
+    tracks = audio_tracks(src)
+    chosen = pick_track(tracks) if track is None else next((item for item in tracks if item.index == track), None)
+    if track is None and chosen and len(tracks) > 1:
+        log(f"This file has {len(tracks)} audio tracks. Using {chosen.label}.")
+    stream = f"0:a:{chosen.index if chosen else track or 0}"
+    delay = chosen.delay if chosen else 0.0
+    decode(src, audio_out, stream=stream, delay=delay, level=level, is_cancelled=is_cancelled)
     if on_progress:
         on_progress(ProgressEvent("Ingest", stage_percent("Ingest", 1), "Audio ready"))
     return audio_out
@@ -184,19 +197,36 @@ def decode(
     target: Path,
     *,
     stream: str = "0:a:0",
+    delay: float = 0.0,
     level: bool = False,
     is_cancelled: Callable[[], bool] | None = None,
 ) -> Path:
-    """Write one audio stream as 16 kHz mono PCM."""
+    """Write one audio stream as 16 kHz mono PCM, with every sound at its time.
+
+    In two steps, because a recording from television can go from mono to
+    stereo and back. FFmpeg starts its filters anew at every such change, and
+    the one that fills holes would take everything before it for a hole.
+    """
 
     if target.exists() and target.samefile(source):
         raise ValueError(f"The extracted sound would replace {source.name} itself. Choose another folder.")
-    command = ["ffmpeg", "-hide_banner", "-nostdin", "-y", "-i", str(source), "-map", stream, "-vn", "-sn"]
-    command += ["-af", ",".join([IN_TIME_FILTER, *([LEVEL_FILTER] if level else [])])]
-    command += ["-ac", "1", "-ar", str(SAMPLE_RATE), "-c:a", "pcm_s16le", str(target)]
-    run_command(command, "ffmpeg audio extraction", is_cancelled=is_cancelled)
-    if not target.exists() or target.stat().st_size <= 44:  # 44 bytes is an empty WAV
-        raise RuntimeError(f"{source.name} has no audio that can be read.")
+    start = ["ffmpeg", "-hide_banner", "-nostdin", "-y"]
+    pcm = ["-ac", "1", "-ar", str(SAMPLE_RATE), "-c:a", "pcm_s16le"]
+    # Matroska, because it can say when a piece of sound begins.
+    even = target.with_name(f"{target.stem}-{os.getpid()}.part.mka")
+    filters = ",".join([IN_TIME_FILTER, *([LEVEL_FILTER] if level else [])])
+    try:
+        for command, empty in (
+            ([*start, "-itsoffset", f"{delay:.3f}", "-i", str(source), "-map", stream, "-vn", "-sn", *pcm, str(even)], 1000),
+            ([*start, "-copyts", "-i", str(even), "-af", filters, *pcm, str(target)], 100),
+        ):
+            run_command(command, "ffmpeg audio extraction", is_cancelled=is_cancelled)
+            written = Path(command[-1])
+            if not written.exists() or written.stat().st_size < empty:  # nothing but the start of a file
+                raise RuntimeError(f"{source.name} has no audio that can be read.")
+    finally:
+        with suppress(OSError):
+            even.unlink(missing_ok=True)
     return target
 
 

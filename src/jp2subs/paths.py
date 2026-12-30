@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from pathlib import Path
 
-from .io import earlier_run
+from .io import earlier_run, heard_from
 
 
 def strip_quotes(raw: str) -> str:
@@ -20,9 +20,14 @@ def default_workdir_for_input(path: Path) -> Path:
 
 
 def workdir_for(source: Path, chosen: Path) -> Path:
-    """The folder somebody chose for a single file, or one inside it when it holds another file's results."""
+    """The folder somebody chose for a single file, or one inside it.
 
-    return chosen if _is_free(chosen, source, set()) else plan_workdirs([source], chosen)[0]
+    Inside it when it holds another file's results, or when this file's are
+    there, from a time when it was one of several.
+    """
+
+    inside = plan_workdirs([source], chosen)[0]
+    return inside if made_from(inside, source) or made_from(chosen, source) is False else chosen
 
 
 def plan_workdirs(sources: Sequence[Path], base: Path | None = None) -> list[Path]:
@@ -47,6 +52,8 @@ def plan_workdirs(sources: Sequence[Path], base: Path | None = None) -> list[Pat
             plain.with_name(source.name.replace(".", "_")),
             plain.with_name(f"{stem} ({source.parent.name or 'root'})"),
         ]
+        if base and made_from(base, source):  # the other way round: it was alone before
+            candidates.insert(0, base)
         number = 2
         while not (folder := next((item for item in candidates if _is_free(item, source, taken)), None)):
             candidates = [plain.with_name(f"{stem} ({number})")]
@@ -77,7 +84,14 @@ def made_from(folder: Path, source: Path) -> bool | None:
     try:
         return before.samefile(source)
     except OSError:  # it is not there any more; was the collection moved?
-        return before.parent.name == source.absolute().parent.name
+        return before.parent.name == source.absolute().parent.name and _same_size(folder, source)
+
+
+def _same_size(folder: Path, source: Path) -> bool:
+    """Whether what was heard came from a file as long as *source*. Season 1 of every show has an ep1."""
+
+    size = next(iter(heard_from(folder).get("identity") or []), None)
+    return source.is_file() and size == source.stat().st_size
 
 
 def _key(path: Path) -> str:

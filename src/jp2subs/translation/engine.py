@@ -13,6 +13,7 @@ from ..runtime.manager import manager
 from . import presets
 from .base import CancelCheck, Cancelled, Context, Provider, TranslationError, parse_glossary
 from .languages import Language, resolve_many
+from .memory import Memory
 from .providers import DeepLProvider, LocalProvider, OfflineProvider, OpenAICompatibleProvider
 
 LOCAL = "local"
@@ -185,6 +186,8 @@ def translate_document(
     cfg=None,
     glossary: str | None = None,
     synopsis: str | None = None,
+    memory: Memory | None = None,
+    again: bool = False,
     on_progress: Callable[[ProgressEvent], None] | None = None,
     on_log: Callable[[str], None] | None = None,
     is_cancelled: CancelCheck | None = None,
@@ -194,9 +197,9 @@ def translate_document(
     A *provider* handed in stays open, so one loaded model can serve several
     calls; one made here is closed again.
 
-    Each language is listed in ``doc.meta.unfinished`` until the caller has put
-    it into a file and takes it off. One that is listed there already, from a
-    run that broke off, continues where that stopped.
+    A language gets into the document when it is finished. Until then its lines
+    are in *memory*, and lines that are in there already, made in the same way,
+    are not translated a second time unless they are wanted *again*.
     """
 
     languages = _as_languages(target_langs)
@@ -206,52 +209,64 @@ def translate_document(
         return doc
 
     log = on_log or (lambda _line: None)
+    memory = memory if memory is not None else Memory()
     if glossary is None or synopsis is None:
         from ..config import load_config
 
         settings = (cfg or load_config()).translation
         glossary = settings.glossary if glossary is None else glossary
         synopsis = settings.synopsis if synopsis is None else synopsis
-    terms = parse_glossary(glossary)
+    terms, synopsis = parse_glossary(glossary), synopsis.strip()
 
     worker = provider or build_provider(engine, cfg, on_log=on_log)
     size = block_size or getattr(worker, "batch_size", 16)
-    mark = _mark(worker, terms, synopsis)
-    work = {}
+    mark = _mark(worker, doc, terms, synopsis)
+    jobs = []
     for language in languages:
-        done = _done_before(doc, language, mark)
-        if done:
-            log(f"{done} of {len(doc.segments)} lines are in {language.name} already, from the run before.")
-        work[language.code] = [(done + start, done + end) for start, end in _blocks(doc.segments[done:], size)]
-    total = max(1, sum(map(len, work.values())))
+        track = memory.track(language.code, mark)
+        if again:
+            track.clear()
+        texts = [track.find(segment) for segment in doc.segments]
+        known = sum(text is not None for text in texts)
+        if known:
+            log(f"{known} of {len(texts)} lines are in {language.name} already, from an earlier run.")
+        jobs.append((language, track, texts, _blocks(doc.segments, texts, size)))
+    total = max(1, sum(len(blocks) for *_, blocks in jobs))
     completed = 0
     try:
-        for language in languages:
-            doc.ensure_translation_key(language.code)
+        for language, track, texts, blocks in jobs:
+            some_known = any(texts)
             tried = usable = 0
-            for start, end in work[language.code]:
+            # Answers wait here until one of them is of use. Blanks alone are
+            # not progress, and must not be noted as if they were.
+            waiting: list[tuple[Segment, str]] = []
+            for start, end in blocks:
                 if is_cancelled and is_cancelled():
                     raise Cancelled
                 block = doc.segments[start:end]
                 context = Context(
-                    before=_history(doc.segments, start, language),
+                    before=_history(doc.segments, texts, start),
                     after=tuple(item.ja_raw for item in doc.segments[end : end + 3]),
                     glossary=terms,
-                    synopsis=synopsis.strip(),
+                    synopsis=synopsis,
                     seconds=tuple(item.duration for item in block),
                 )
                 translated = worker.translate(
                     [item.ja_raw for item in block], language, context=context, is_cancelled=is_cancelled
                 )
-                for segment, text in zip(block, translated, strict=True):
-                    segment.translations[language.code] = text
-                doc.meta.unfinished[language.code] = f"{mark}:{end}"
+                waiting += zip(block, translated, strict=True)
+                texts[start:end] = translated
                 usable += sum(map(bool, translated))
                 tried += sum(any(ch.isalpha() for ch in item.ja_raw) for item in block)
-                if not usable and (tried >= _GIVE_UP_AFTER or tried and end == len(doc.segments)):
+                last = (start, end) == blocks[-1]
+                if not usable and (tried >= _GIVE_UP_AFTER or tried and last and not some_known):
                     raise TranslationError(
                         f"None of the first {tried} lines came back as {language.name}. Try another model or translator."
                     )
+                if usable or last:
+                    for segment, text in waiting:
+                        track.add(segment, text)
+                    waiting.clear()
 
                 completed += 1
                 if on_progress:
@@ -263,6 +278,8 @@ def translate_document(
                             detail=f"{end}/{len(doc.segments)} lines · {language.name}",
                         )
                     )
+            for segment, text in zip(doc.segments, texts, strict=True):
+                segment.translations[language.code] = text or ""
             _report_gaps(doc, language, log)
     finally:
         if provider is None:
@@ -273,19 +290,14 @@ def translate_document(
     return doc
 
 
-def _mark(worker: Provider, terms: Sequence[tuple[str, str]], synopsis: str) -> str:
-    """Stands for everything that makes one translation differ from another."""
+def _mark(worker: Provider, doc: MasterDocument, terms: Sequence[tuple[str, str]], synopsis: str) -> str:
+    """Stands for everything that makes one translation of this file differ from another."""
 
-    model = getattr(getattr(worker, "client", None), "model", "") or getattr(worker, "model", "")
-    parts = [worker.name, str(model), getattr(worker, "keep_honorifics", True), list(terms), synopsis.strip()]
-    return hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
-
-
-def _done_before(doc: MasterDocument, language: Language, mark: str) -> int:
-    """How many lines from the start an interrupted run got through, in the same way as this one would."""
-
-    before, _, done = doc.meta.unfinished.get(language.code, "").partition(":")
-    return min(int(done), len(doc.segments)) if before == mark and done.isdigit() else 0
+    text = "".join("".join(segment.ja_raw.split()) for segment in doc.segments)
+    names = [pair for pair in terms if pair[0] in text]
+    recipe = worker.recipe(names, synopsis) if hasattr(worker, "recipe") else (worker.name, names, synopsis)
+    # The number changes when the prompts do and old translations should not be kept.
+    return hashlib.sha256(json.dumps([1, *recipe], ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
 
 
 def try_out(engine: str, cfg=None) -> str:
@@ -305,13 +317,18 @@ def try_out(engine: str, cfg=None) -> str:
     return answer
 
 
-def _blocks(segments: Sequence[Segment], size: int) -> list[tuple[int, int]]:
-    """Runs of at most *size* lines, ending at a scene change when one is near."""
+def _blocks(segments: Sequence[Segment], texts: Sequence[str | None], size: int) -> list[tuple[int, int]]:
+    """The lines without a text, in runs of at most *size* that end at a scene change when one is near."""
 
     blocks = []
     start = 0
     while start < len(segments):
-        end = min(start + size, len(segments))
+        if texts[start] is not None:
+            start += 1
+            continue
+        end = start + 1
+        while end < min(start + size, len(segments)) and texts[end] is None:
+            end += 1
         for index in range(end, start + size // 2, -1):
             if index < len(segments) and segments[index].start - segments[index - 1].end >= _SCENE_GAP:
                 end = index
@@ -321,7 +338,7 @@ def _blocks(segments: Sequence[Segment], size: int) -> list[tuple[int, int]]:
     return blocks
 
 
-def _history(segments: Sequence[Segment], start: int, language: Language) -> tuple[tuple[str, str], ...]:
+def _history(segments: Sequence[Segment], texts: Sequence[str | None], start: int) -> tuple[tuple[str, str], ...]:
     """Recent lines of the same scene that are already translated."""
 
     out: list[tuple[str, str]] = []
@@ -330,18 +347,23 @@ def _history(segments: Sequence[Segment], start: int, language: Language) -> tup
         if index < len(segments) and segments[index].start - segments[index - 1].end >= _SCENE_GAP:
             break
         index -= 1
-        text = segments[index].translations.get(language.code, "")
+        text = texts[index]
         if text:
             out.append((segments[index].ja_raw, text))
     return tuple(reversed(out))
 
 
 def _report_gaps(doc: MasterDocument, language: Language, log: Callable[[str], None]) -> None:
-    empty = [s for s in doc.segments if s.ja_raw.strip() and not s.translations.get(language.code, "").strip()]
-    for segment in empty:
-        segment.note = segment.note or f"Not translated into {language.name}"
+    remark = f"Not translated into {language.name}"
+    empty = 0
+    for segment in doc.segments:
+        if segment.ja_raw.strip() and not segment.translations[language.code].strip():
+            segment.note = segment.note or remark
+            empty += 1
+        elif segment.note == remark:
+            segment.note = ""
     if empty:
-        log(f"{len(empty)} line(s) could not be translated into {language.name}; they are marked for review.")
+        log(f"{empty} line(s) could not be translated into {language.name}; they are marked for review.")
 
 
 def _as_languages(values: Iterable[str] | Sequence[Language]) -> list[Language]:

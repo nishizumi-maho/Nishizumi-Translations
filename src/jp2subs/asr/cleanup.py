@@ -117,11 +117,12 @@ def _drop_repeated_lines(
         limit = _LONG_LINES if len(keys[index]) >= 8 else _SHORT_LINES
         out.append(segments[index])
         for previous, extra in zip(segments[index:end], segments[index + 1 : end + 1], strict=True):
-            # Said again: there is a voice, and it paused before it began.
+            # Said again: there is a voice, and it paused before it began. A
+            # short line can end a moment before the detector hears it.
             again = (
                 speech is not None
                 and speech.coverage(extra.start, extra.end) >= _SILENT
-                and speech.last_silence_end(previous.start, extra.end) is not None
+                and speech.begins_between(previous.start, extra.end + 0.25)
             )
             if run >= (_VOICED_LINES if again else limit):
                 _record(transcript, extra, "same line repeated")

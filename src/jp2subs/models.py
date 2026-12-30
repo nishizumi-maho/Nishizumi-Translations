@@ -175,10 +175,6 @@ class Meta:
     #: Checksums of the subtitle files made so far, by name. They tell a file
     #: that is still as it was written from one that somebody has corrected.
     written: dict[str, str] = field(default_factory=dict)
-    #: Languages whose translation did not make it into a subtitle file yet:
-    #: a mark for the translator and names it was made with, and how many lines
-    #: from the start are done.
-    unfinished: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -221,7 +217,6 @@ class MasterDocument:
             tool_versions=meta.get("tool_versions", {}),
             settings=meta.get("settings", {}),
             written=dict(meta.get("written") or {}),
-            unfinished=dict(meta.get("unfinished") or {}),
         )
         segments = []
         for seg in data.get("segments", []):

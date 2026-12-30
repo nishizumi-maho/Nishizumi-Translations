@@ -161,6 +161,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.settings_page.navigate.connect(self.go_to)
 
         self.components_page.components_changed.connect(self._on_components_changed)
+        self.components_page.component_installed.connect(self.transcribe_page.adopt)
         self.settings_page.theme_changed.connect(self.apply_theme)
         self.settings_page.settings_saved.connect(self._on_settings_saved)
         self.settings_page.settings_reset.connect(self.transcribe_page.reload_config)
@@ -282,6 +283,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.cfg = load_app_state()
             self.cfg.app.setup_completed = True
             persist_app_state(self.cfg)
+            for key in dialog.installed:
+                self.transcribe_page.adopt(key)
             self._on_components_changed()
             self.components_page.refresh()
 

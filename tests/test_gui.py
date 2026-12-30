@@ -290,9 +290,12 @@ def test_choices_reach_the_job_and_the_settings(page, media, tmp_path):
     page.glossary_edit.setPlainText("美咲 = Misaki")
     page.track_spin.setValue(2)
     page.line_spin.setValue(14)
+    page.translate_again_check.setChecked(True)
     page.start()
     [worker] = FakeWorker.made
     job = worker.job
+    # Asked for once is not asked for every time.
+    assert job.translate_again and not job.transcribe_again and not page.translate_again_check.isChecked()
 
     assert (job.fmt, job.generate_romaji, job.translate_engine, job.languages) == ("ass", True, "deepl", ["en", "pt-BR"])
     assert (job.audio_track, job.line_length, job.model_size, job.glossary) == (1, 14, "small", "美咲 = Misaki")
@@ -644,15 +647,115 @@ def test_the_model_made_for_the_card_takes_over(app, page, install, radeon):
     page.refresh_components()
     page.model_combo.select("large-v3-turbo")
     install("ggml:large-v3-turbo")
-    page.refresh_components()
+    page.adopt("ggml:large-v3-turbo")
     assert page.model_combo.currentData() == "large-v3-turbo"  # its engine is still missing
 
     install("engine:ggml")
-    page.refresh_components()
+    page.refresh_components()  # it is there now, but nobody has just installed it
+    assert page.model_combo.currentData() == "large-v3-turbo"
+    page.adopt("ggml:large-v3-turbo")
     assert page.model_combo.currentData() == load_config().defaults.model_size == "ggml:large-v3-turbo"
     page.model_combo.select("large-v3-turbo")  # going back is a choice and stays one
     page.refresh_components()
     assert page.model_combo.currentData() == "large-v3-turbo"
+
+
+def test_a_chosen_model_has_to_have_its_engine(app, radeon, page, monkeypatch, tmp_path):
+    own = tmp_path / "mine.bin"
+    own.write_bytes(b"lmgg" + b"0" * 12)
+    monkeypatch.setattr(transcribe, "ask", lambda *_args, **_kw: "file")
+    monkeypatch.setattr(QtWidgets.QFileDialog, "getOpenFileName", lambda *_args, **_kw: (str(own), ""))
+    page._choose_own_model()
+    # It used to extract the sound for minutes and fail then.
+    assert not page.run_btn.isEnabled() and "This model needs: " in page.readiness.text()
+
+    page.model_combo.select("small")
+    page._on_model_activated(page.model_combo.currentIndex())
+    assert page.run_btn.isEnabled() and page.readiness.isHidden()
+
+
+def test_a_model_that_is_repaired_is_used_again(app, radeon, page, install):
+    # The same model for the processor, from version 2, stands in for it meanwhile.
+    for key in ("ggml:large-v3-turbo", "model:large-v3-turbo"):
+        install(key)
+    engine = install("engine:ggml")
+    page._keep_model("ggml:large-v3-turbo")
+    page.reload_config()
+    assert page.model_combo.currentData() == "ggml:large-v3-turbo"
+
+    (engine / "whisper-cli.exe").unlink()  # a virus scanner did not like it
+    page.refresh_components()
+    assert page.model_combo.currentData() == "large-v3-turbo" and page.run_btn.isEnabled()
+    assert "cannot run at the moment" in page.model_hint.text()
+    page._remember()
+    assert load_config().defaults.model_size == "ggml:large-v3-turbo"
+
+    install("engine:ggml")
+    page.refresh_components()
+    assert page.model_combo.currentData() == "ggml:large-v3-turbo" and "at the moment" not in page.model_hint.text()
+    # Picking the stand-in makes it the choice.
+    (engine / "whisper-cli.exe").unlink()
+    page.refresh_components()
+    page._on_model_activated(page.model_combo.currentIndex())
+    page._remember()
+    assert load_config().defaults.model_size == "large-v3-turbo"
+
+
+def test_the_usual_setting_stays_on_the_card(app, radeon, page, install):
+    for key in ("engine:ggml", "ggml:large-v3-turbo"):
+        install(key)
+    page.reload_config()  # "large-v3-turbo", which means either format
+    assert page.model_combo.currentData() == "ggml:large-v3-turbo"
+    install("model:large-v3-turbo")
+    page.refresh_components()
+    assert page.model_combo.currentData() == "ggml:large-v3-turbo"
+
+
+def test_a_model_that_no_engine_here_can_run_is_refused(app, page, monkeypatch, tmp_path, boxes):
+    monkeypatch.setattr(transcribe.catalog, "is_windows", lambda: False)
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    own = tmp_path / "mine.bin"
+    own.write_bytes(b"lmgg" + b"0" * 12)
+    monkeypatch.setattr(transcribe, "ask", lambda *_args, **_kw: "file")
+    monkeypatch.setattr(QtWidgets.QFileDialog, "getOpenFileName", lambda *_args, **_kw: (str(own), ""))
+    before = load_config().defaults.model_size
+    page._choose_own_model()
+    assert "whisper-cli" in boxes[1][2] and load_config().defaults.model_size == before
+
+    # It can come from the settings as well, copied from another computer.
+    page._keep_model(str(own))
+    page.reload_config()
+    assert page.model_combo.currentData() == "small" and "cannot run on this system" in page.model_hint.text()
+    assert page.run_btn.isEnabled()
+
+
+def test_only_something_new_is_announced(app, manager, install, monkeypatch):
+    page = ComponentsPage()
+    row = next(row for row in page._rows if row.component.key == "model:small")
+    told = []
+    page.component_installed.connect(told.append)
+    monkeypatch.setattr(workers.manager, "install", lambda key, **_: install(key))
+    for _again in range(2):  # the second time it is a repair or an update
+        row.start_install()
+        _until(app, lambda: not row.is_busy)
+        assert told == ["model:small"]
+
+
+def test_a_drive_that_comes_back_changes_no_setting(app, radeon, install, monkeypatch):
+    for key in ("tool:ffmpeg", "engine:ggml", "ggml:large-v3-turbo", "model:ja-760m"):
+        install(key)
+    cfg = AppConfig()
+    cfg.defaults.model_size = "ja-760m"
+    save_config(cfg)
+    with monkeypatch.context() as unplugged:
+        unplugged.setattr(store, "unreachable", lambda: "The drive is not connected.")
+        unplugged.setattr(manager_module.ComponentManager, "usable_models", lambda self: [])
+        window = MainWindow()
+
+    monkeypatch.setattr(MainWindow, "isActiveWindow", lambda self: True)
+    window.changeEvent(QtCore.QEvent(QtCore.QEvent.Type.ActivationChange))
+    assert window.transcribe_page.model_combo.currentData() == load_config().defaults.model_size == "ja-760m"
+    window.close()
 
 
 def test_back_to_the_defaults_reaches_every_page(app, boxes):
@@ -724,6 +827,43 @@ def test_the_folder_stays_while_something_uses_it(app, boxes, monkeypatch):
     assert boxes[1][1] == "Something is still running"
 
 
+@pytest.fixture
+def one_model(monkeypatch, tmp_path):
+    """A folder chosen in the settings, with one model in it."""
+
+    monkeypatch.delenv(store.ENV_DATA_DIR)
+    for name in ("LOCALAPPDATA", "XDG_DATA_HOME", "HOME"):
+        monkeypatch.setenv(name, str(tmp_path / "profile"))
+    folder = tmp_path / "disk" / "jp2subs"
+    store.set_data_dir(folder)
+    weights = folder / "models" / "small" / "model.bin"
+    weights.parent.mkdir()
+    weights.write_bytes(b"0" * 64)
+    store.write_manifest({"model:small": {"path": str(weights.parent)}})
+    return weights
+
+
+def test_one_folder_by_another_name_is_not_moved_onto_itself(app, boxes, one_model, tmp_path, make_link, monkeypatch):
+    link = tmp_path / "other name"
+    make_link(link, store.data_dir())
+    monkeypatch.setattr(QtWidgets.QFileDialog, "getExistingDirectory", lambda *_args, **_kw: str(link))
+    monkeypatch.setattr(storage, "_ask_about_existing", lambda *_args: pytest.fail("there is nothing to move"))
+
+    assert storage.change_location(QtWidgets.QWidget()) is True
+    assert store.data_dir() == link and one_model.exists()
+    assert "delete" not in boxes[-1][2]
+
+
+def test_what_is_installed_moves_to_the_folder_that_was_picked(app, boxes, one_model, tmp_path, monkeypatch):
+    target = tmp_path / "new" / "jp2subs"
+    monkeypatch.setattr(QtWidgets.QFileDialog, "getExistingDirectory", lambda *_args, **_kw: str(target))
+    monkeypatch.setattr(storage, "_ask_about_existing", lambda *_args: True)
+
+    assert storage.change_location(QtWidgets.QWidget()) is True
+    assert (target / "models" / "small" / "model.bin").exists() and not one_model.exists()
+    assert str(target) in boxes[-1][2] and "in use" not in boxes[-1][2]
+
+
 # -- first run -------------------------------------------------------------
 
 
@@ -735,6 +875,23 @@ def test_the_first_run_installs_what_this_computer_needs(app, manager, small_cat
     dialog._translator_check.setChecked(True)
     assert [item.key for item in dialog._wanted()][-1] == "translate:hy-mt3-7b"
     assert "AI translator" in dialog._status.text()
+
+
+def test_the_first_run_uses_what_it_installed(app, radeon, install, monkeypatch):
+    monkeypatch.setattr("jp2subs.config.shutil.which", lambda name: None)
+
+    def install_everything(dialog):
+        for item in dialog._wanted():
+            install(item.key)
+            dialog.installed.append(item.key)
+
+    monkeypatch.setattr(SetupDialog, "exec", install_everything)
+    window = MainWindow()
+    window.cfg.app.check_updates_on_start = False
+    window.run_first_run_checks()
+    assert window.transcribe_page.model_combo.currentData() == load_config().defaults.model_size == "ggml:large-v3-turbo"
+    assert window.transcribe_page.run_btn.isEnabled()
+    window.close()
 
 
 def test_a_drive_that_is_not_connected_does_not_start_the_setup(app, manager, monkeypatch):

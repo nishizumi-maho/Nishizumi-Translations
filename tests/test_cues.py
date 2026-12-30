@@ -1,6 +1,8 @@
 """From recognised words to subtitles: timing, length, and no lost text."""
 from itertools import pairwise
 
+import pytest
+
 from jp2subs.cues import Layout, build_document
 from jp2subs.linebreak import limits_for, width
 from jp2subs.models import RawSegment, Transcript, Word
@@ -71,6 +73,15 @@ def test_half_width_punctuation_becomes_japanese():
     [cue] = build_document(_transcript(_spoken("本当に?", 1.0))).segments
 
     assert cue.ja_raw == "本当に？"
+
+
+@pytest.mark.parametrize(
+    ("heard", "shown"), [("え?...", "え？…"), ("待て!...行くぞ", "待て！…行くぞ"), ("えっ!?...", "えっ！？…"), ("3...2...1...", "3...2...1...")]
+)
+def test_dots_after_a_mark_are_one_sign(heard, shown):
+    [segment] = build_document(_transcript(_spoken(heard, 1.0))).segments
+
+    assert "".join(segment.ja_raw.split()) == shown
 
 
 def test_doubtful_lines_are_marked():

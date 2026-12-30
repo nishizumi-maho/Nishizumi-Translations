@@ -21,12 +21,32 @@ def sandbox(monkeypatch, tmp_path):
     return tmp_path
 
 
-def _installed_model(root, alias="small"):
+def _installed_model(root, alias="small", *, listed=True):
     model_dir = root / "models" / alias
     model_dir.mkdir(parents=True)
     (model_dir / "config.json").write_text("{}", encoding="utf-8")
     (model_dir / "model.bin").write_bytes(b"0" * 64)
+    if listed:
+        _list(root, f"models/{alias}")
     return model_dir
+
+
+def _list(root, *places):
+    """Add to the app's list of what it installed in *root*."""
+
+    entries = {place: {"path": str(root / place)} for place in places}
+    store.write_manifest({**store.read_manifest(root), **entries}, root)
+
+
+def _use(folder):
+    """Make *folder* the one in use, whatever is in it. Version 2 took any."""
+
+    store.location_file().parent.mkdir(parents=True, exist_ok=True)
+    store.location_file().write_text(json.dumps({"data_dir": str(folder)}), encoding="utf-8")
+
+
+def _files(root):
+    return {path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file()}
 
 
 def test_default_location_is_used_without_a_pointer(sandbox):
@@ -105,9 +125,7 @@ def test_switching_folders_can_leave_the_downloads_behind(sandbox):
 
 def test_across_drives_the_files_go_one_by_one(sandbox):
     source, target = store.data_dir(), sandbox / "disk-d" / "jp2subs"
-    (source / "models" / "small").mkdir(parents=True)
-    (source / "models" / "small" / "model.bin").write_bytes(b"x" * 200)
-    (source / "components.json").write_text("{}", encoding="utf-8")
+    (_installed_model(source) / "model.bin").write_bytes(b"x" * 200)
     # A folder of the same name makes the fast rename impossible, forcing the copy loop.
     (target / "models" / "small").mkdir(parents=True)
 
@@ -123,9 +141,9 @@ def test_an_interrupted_move_can_be_run_again(sandbox, monkeypatch):
     source, target = store.data_dir(), sandbox / "disk-d" / "jp2subs"
     for alias in ("medium", "small"):
         _installed_model(source, alias)
-    store.write_manifest({"model:small": {"path": "x"}})
     (source / "tools" / "ffmpeg").mkdir(parents=True)
     (source / "tools" / "ffmpeg" / "ffmpeg.exe").write_bytes(b"0")
+    _list(source, "tools/ffmpeg")
     for alias in ("medium", "small"):  # as on another drive: the files have to be copied
         (target / "models" / alias).mkdir(parents=True)
     real, moved = store.shutil.copy2, []
@@ -155,34 +173,232 @@ def test_a_library_in_use_does_not_stop_the_move(sandbox):
     source, target = store.data_dir(), sandbox / "disk-d" / "jp2subs"
     _installed_model(source)
     (source / "tools" / "cuda").mkdir(parents=True)
+    _list(source, "tools/cuda")
     with (source / "tools" / "cuda" / "cublas.dll").open("wb") as library:
         library.write(b"0" * 10)
         library.flush()
-        store.set_data_dir(target, move_existing=True)
+        done = store.set_data_dir(target, move_existing=True)
 
-        assert store.data_dir() == target
+        assert store.data_dir() == target and done.in_use == [source / "tools" / "cuda" / "cublas.dll"]
+        assert f"1 file(s) were in use and are still in {source}" in done.remarks()[0]
         assert (target / "tools" / "cuda" / "cublas.dll").stat().st_size == 10
         assert (target / "models" / "small" / "model.bin").exists()
-        assert [path.name for path in source.rglob("*") if path.is_file()] == ["cublas.dll"]
+        # The rest is gone, and the way back is open.
+        assert _files(source) == {"components.json", "tools/cuda/cublas.dll"}
+        assert list(store.read_manifest(source)) == ["tools/cuda"] and store.validate_location(source) == ""
 
 
 @pytest.mark.parametrize("link_is", ["current", "target"])
-def test_one_folder_under_two_names_is_not_emptied(sandbox, link_is):
+def test_one_folder_under_two_names_is_not_emptied(sandbox, make_link, link_is):
     real, link = sandbox / "disk-d" / "jp2subs", sandbox / "link"
     model = _installed_model(real)
-    if os.name == "nt":
-        import _winapi
-
-        _winapi.CreateJunction(str(real), str(link))
-    else:
-        link.symlink_to(real, target_is_directory=True)
+    make_link(link, real)
     current, target = (link, real) if link_is == "current" else (real, link)
-    store.location_file().parent.mkdir(parents=True, exist_ok=True)
-    store.location_file().write_text(json.dumps({"data_dir": str(current)}), encoding="utf-8")
+    _use(current)
 
     store.set_data_dir(target, move_existing=True)
     assert store.data_dir() == target
     assert (model / "model.bin").stat().st_size == 64 and (model / "config.json").exists()
+
+
+def test_two_shares_of_a_nas_are_one_folder(sandbox, make_link, monkeypatch):
+    # The home folder and the folder of all homes, with a serial number each.
+    real, share = sandbox / "home" / "jp2subs", sandbox / "homes"
+    _installed_model(real)
+    make_link(share, real)
+    _use(real)
+    monkeypatch.setattr(store.Path, "samefile", lambda left, right: str(left) == str(right))
+    monkeypatch.setattr(store.Path, "resolve", lambda path, strict=False: path)
+
+    assert store.same_place(real, share) and not store.same_place(real, sandbox)
+    store.set_data_dir(share, move_existing=True)
+    assert _files(real) == {"components.json", "models/small/config.json", "models/small/model.bin"}
+
+
+@pytest.mark.parametrize("place", ["models", "models/small", "models/ggml/small"])
+@pytest.mark.parametrize("same_drive", [True, False])
+def test_files_behind_a_link_are_copied_and_never_deleted(sandbox, make_link, monkeypatch, place, same_drive):
+    # One folder of models that several programs share, reached through a link.
+    source, target, shared = store.data_dir(), sandbox / "disk-d" / "jp2subs", sandbox / "shared"
+    own = "models/ggml/small" if "ggml" in place else "models/small"
+    (source / own).parent.mkdir(parents=True)
+    behind = shared / Path(own).relative_to(place)
+    behind.mkdir(parents=True)
+    (behind / "model.bin").write_bytes(b"0" * 64)
+    (shared / "other.bin").write_bytes(b"theirs")
+    if place == "models":
+        (source / "models").rmdir()
+    make_link(source / place, shared)
+    _list(source, own)
+    if not same_drive:
+        monkeypatch.setattr(store.Path, "rename", _another_drive)
+    before = _files(shared)
+
+    done = store.set_data_dir(target, move_existing=True)
+
+    assert _files(shared) == before
+    assert (target / own / "model.bin").stat().st_size == 64 and not store._is_link(target / own)
+    # Said, still on the old list, and so no obstacle on the way back.
+    assert done.kept == [source / own] and str(source / own) in done.remarks()[0]
+    assert store.validate_location(source) == ""
+    store.set_data_dir(source, move_existing=True)
+    assert _files(shared) == before and (source / own / "model.bin").stat().st_size == 64
+
+
+def _another_drive(path, target):
+    raise OSError(17, "The system cannot move the file to a different disk drive")
+
+
+def test_a_new_folder_that_leads_back_to_the_old_one_loses_nothing(sandbox, make_link):
+    source, target = store.data_dir(), sandbox / "disk-d" / "jp2subs"
+    model = _installed_model(source)
+    make_link(target / "models", source / "models")
+    _list(target, "models/small")
+
+    store.set_data_dir(target, move_existing=True)
+
+    assert _files(model) == {"config.json", "model.bin"} and store.used_space() == 66
+
+
+def test_the_old_folder_stays_in_use_when_the_new_one_cannot_be_noted(sandbox, monkeypatch):
+    model = _installed_model(store.data_dir())
+
+    def refused(target):
+        raise PermissionError("data_location.json")
+
+    monkeypatch.setattr(store, "_remember", refused)
+    with pytest.raises(PermissionError):
+        store.set_data_dir(sandbox / "disk-d" / "jp2subs", move_existing=True)
+    assert _files(model) == {"config.json", "model.bin"} and store.used_space() == 66
+
+
+@pytest.mark.parametrize("move", [True, False])
+def test_a_folder_that_cannot_be_used_is_not_switched_to(sandbox, monkeypatch, move):
+    # Windows calls every folder writable until something is written.
+    model = _installed_model(store.data_dir())
+    old, target = store.data_dir(), sandbox / "program files" / "jp2subs"
+    real = store.Path.mkdir
+
+    def denied(path, *args, **options):
+        if "program files" in str(path) and path.name != "program files":
+            raise PermissionError(13, "Access is denied")
+        return real(path, *args, **options)
+
+    target.parent.mkdir()
+    monkeypatch.setattr(store.Path, "mkdir", denied)
+    assert "not writable" in store.validate_location(target)
+    monkeypatch.setattr(store, "validate_location", lambda path: "")
+    with pytest.raises(PermissionError):
+        store.set_data_dir(target, move_existing=move)
+    assert store.data_dir() == old and _files(model) == {"config.json", "model.bin"}
+
+
+def test_nothing_in_the_new_folder_is_overwritten(sandbox):
+    # Chosen in version 2, which took any folder, and left with "Start fresh".
+    source, target = store.data_dir(), sandbox / "AI"
+    _installed_model(target, "medium")
+    own = target / "tools" / "ffmpeg" / "bin" / "ffmpeg.exe"
+    for path, text in ((own, b"theirs"), (source / "tools" / "ffmpeg" / "bin" / "ffmpeg.exe", b"ours")):
+        path.parent.mkdir(parents=True)
+        path.write_bytes(text)
+    model = _installed_model(source)
+    _list(source, "tools/ffmpeg")
+
+    with pytest.raises(ValueError, match="does not come from this app"):
+        store.set_data_dir(target, move_existing=True)
+    assert own.read_bytes() == b"theirs" and _files(model) == {"config.json", "model.bin"}
+    assert store.data_dir() == source and list(store.read_manifest(target)) == ["models/medium"]
+
+
+def test_a_forced_folder_is_not_emptied(sandbox, monkeypatch):
+    stick = sandbox / "stick"
+    model = _installed_model(stick)
+    monkeypatch.setenv(store.ENV_DATA_DIR, str(stick))
+    with pytest.raises(ValueError, match="wins over any saved folder"):
+        store.set_data_dir(sandbox / "disk-d" / "jp2subs", move_existing=True)
+    assert _files(model) == {"config.json", "model.bin"}
+
+
+def test_what_the_list_lost_still_comes_along(sandbox, windows, install):
+    # Version 2 copied one list over another when folders were joined.
+    manager = ComponentManager()
+    folders = {key: install(key) for key in ("model:small", "ggml:small", "translate:hy-mt3-1.8b", "engine:ggml")}
+    manager._record("model:small", folders["model:small"])
+    assert manager.total_size() == sum(map(store.dir_size, folders.values()))
+    old, target = store.data_dir(), sandbox / "disk-d" / "jp2subs"
+
+    done = manager.relocate(target, move=True)
+
+    assert all(manager.is_installed(key) for key in folders) and store.data_dir() == target
+    assert set(store.read_manifest()) == set(folders)
+    # It may be somebody else's, so it stays where it was as well.
+    assert set(done.kept) == {folder for key, folder in folders.items() if key != "model:small"}
+    assert not (old / "models" / "small").exists() and (old / "tools" / "engine").is_dir()
+
+
+def test_another_window_does_not_take_entries_off_the_list(sandbox, install):
+    first, second = ComponentManager(), ComponentManager()
+    assert first._manifest() == {}
+    second._record("model:small", install("model:small"))
+    first._record("ggml:small", install("ggml:small"))
+    assert set(store.read_manifest()) == {"model:small", "ggml:small"}
+    second._forget("ggml:small")
+    assert set(store.read_manifest()) == {"model:small"}
+
+
+def test_a_list_that_cannot_be_read_right_now_is_not_replaced(sandbox, monkeypatch):
+    _installed_model(store.data_dir())
+    before = store.manifest_path().read_text("utf-8")
+    real = store.Path.read_bytes
+
+    def busy(path):
+        if path.name == store.MANIFEST:
+            raise PermissionError(13, "in use")
+        return real(path)
+
+    with monkeypatch.context() as locked:
+        locked.setattr(store.Path, "read_bytes", busy)
+        with pytest.raises(PermissionError):
+            store.change_manifest("model:medium", {"path": "x"})
+    assert store.manifest_path().read_text("utf-8") == before
+
+
+def test_a_copy_is_on_the_disk_before_the_original_goes(sandbox, monkeypatch):
+    source, target = store.data_dir(), sandbox / "disk-d" / "jp2subs"
+    model = _installed_model(source)
+    (model / "config.json").chmod(0o444)  # cannot be opened for writing, and neither can its copy
+    monkeypatch.setattr(store.Path, "rename", _another_drive)
+    real, flushed = os.fsync, []
+    monkeypatch.setattr(store.os, "fsync", lambda handle: (flushed.append(os.fstat(handle).st_size), real(handle)))
+
+    store.set_data_dir(target, move_existing=True)
+
+    assert 64 in flushed
+    assert _files(target / "models" / "small") == {"config.json", "model.bin"}
+
+
+def test_a_first_download_that_is_not_finished_comes_along(sandbox, small_catalog):
+    manager = ComponentManager()
+    item = catalog.component("model:small")
+    store.ensure_dirs()
+    manager._prepare_staging(item, manager._staging(item))
+    (manager._staging(item) / "model.bin.part").write_bytes(b"0" * 10)
+    old = store.data_dir()
+    assert store.used_space() > 10 and store.looks_like_data_dir(old)
+
+    store.set_data_dir(sandbox / "disk-d" / "jp2subs", move_existing=True)
+    assert manager._arrived(item) == 10 and not old.exists()
+
+
+def test_a_list_that_was_cut_off_is_put_together_again(sandbox, small_catalog):
+    # Version 2 wrote it in place. By name alone, but only then.
+    _installed_model(store.data_dir())
+    _installed_model(store.data_dir(), "checkpoints", listed=False)
+    store.manifest_path().write_text('{"model:small": {"pa', encoding="utf-8")
+    assert store.used_space() == 66 and list(store.read_manifest()) == ["model:small"]
+
+    store.write_manifest({"style": "of a web project"})
+    assert store.own_folders(store.data_dir()) == [] and store.read_manifest() == {}
 
 
 def test_a_drive_without_room_is_noticed_first(sandbox, monkeypatch):
@@ -203,9 +419,7 @@ def test_moving_leaves_everything_else_in_the_folder_alone(sandbox):
     (shared / "output").mkdir()
     (shared / "output" / "picture.png").write_bytes(b"mine")
     (shared / "notes.txt").write_text("mine", encoding="utf-8")
-    store.write_manifest({"model:small": {"path": "x"}}, shared)
-    store.location_file().parent.mkdir(parents=True, exist_ok=True)
-    store.location_file().write_text(json.dumps({"data_dir": str(shared)}), encoding="utf-8")
+    _use(shared)
     assert store.used_space() == 66
 
     store.set_data_dir(sandbox / "disk-d" / "jp2subs", move_existing=True)
@@ -218,31 +432,30 @@ def test_models_of_another_program_stay_where_they_are(sandbox):
     # D:\\AI with nothing but "models" in it passed for ours in version 2.
     shared = sandbox / "AI"
     _installed_model(shared, "owner__own-model")
-    _installed_model(shared, "checkpoints")
-    (shared / "tools" / "blender").mkdir(parents=True)
-    (shared / "tools" / "blender" / "blender.exe").write_bytes(b"0")
-    store.write_manifest({"model:hf:owner/own-model": {"path": str(shared / "models" / "owner__own-model")}}, shared)
-    store.location_file().parent.mkdir(parents=True, exist_ok=True)
-    store.location_file().write_text(json.dumps({"data_dir": str(shared)}), encoding="utf-8")
+    # Also under names that the app uses itself.
+    theirs = ["models/checkpoints/a", "models/large-v3/model.bin", "models/ggml/mine.bin", "tools/ffmpeg/bin/ffmpeg.exe",
+              "tools/engine.old/a.dll", "models/x.incomplete/a", "cache/huggingface/a"]  # fmt: skip
+    for name in theirs:
+        (shared / name).parent.mkdir(parents=True, exist_ok=True)
+        (shared / name).write_bytes(b"0")
+    _use(shared)
     assert store.used_space() == 66
 
     store.set_data_dir(sandbox / "disk-d" / "jp2subs", move_existing=True)
 
-    left = {path.relative_to(shared).as_posix() for path in shared.rglob("*") if path.is_file()}
-    assert left == {"models/checkpoints/config.json", "models/checkpoints/model.bin", "tools/blender/blender.exe"}
+    assert _files(shared) == set(theirs)
     assert [path.name for path in store.models_dir().iterdir()] == ["owner__own-model"]
 
 
 def test_moving_into_a_folder_used_before_keeps_what_it_lists(sandbox):
     target = sandbox / "disk-d" / "jp2subs"
-    _installed_model(target, "older")
-    store.write_manifest({"model:older": {"path": "a"}, "model:small": {"path": "b"}}, target)
-    _installed_model(store.data_dir())
-    store.write_manifest({"model:small": {"path": "c"}})
+    older = _installed_model(target, "older")
+    _list(target, "models/small")
+    small = _installed_model(store.data_dir())
 
     store.set_data_dir(target, move_existing=True)
 
-    assert store.read_manifest() == {"model:older": {"path": "a"}, "model:small": {"path": "c"}}
+    assert store.read_manifest() == {"models/older": {"path": str(older)}, "models/small": {"path": str(small)}}
     assert (target / "models" / "older").is_dir() and (target / "models" / "small").is_dir()
 
 
@@ -286,7 +499,6 @@ def test_validate_location_accepts_an_existing_component_folder(sandbox):
     assert store.validate_location(target) == ""
 
     _installed_model(target)
-    store.write_manifest({"model:small": {"path": "x"}}, target)
     assert store.validate_location(target) == ""
 
 

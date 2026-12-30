@@ -38,6 +38,8 @@ class SetupDialog(QtWidgets.QDialog):
         self._current: Component | None = None
         self._worker: ComponentInstallWorker | None = None
         self._failed: list[str] = []
+        #: Keys of what was downloaded here.
+        self.installed: list[str] = []
         self._closing = False
 
         layout = QtWidgets.QVBoxLayout(self)
@@ -201,7 +203,7 @@ class SetupDialog(QtWidgets.QDialog):
         wanted: list[Component] = []
         if not detect_ffmpeg(load_config().ffmpeg_path):
             wanted.append(catalog.ffmpeg_component())
-        if not manager.usable_models():
+        if not manager.ready_models():
             chosen = next((item for radio, item in self._models if radio.isChecked()), None)
             wanted += manager.needed_for(chosen.key) if chosen else []
         if self._translator_check and self._translator_check.isChecked() and self._translator:
@@ -281,7 +283,8 @@ class SetupDialog(QtWidgets.QDialog):
         self._status.setText(f"{self._current.name if self._current else ''} · {detail}")
 
     @QtCore.Slot(object)
-    def _on_one_finished(self, _key: object) -> None:
+    def _on_one_finished(self, key: object) -> None:
+        self.installed.append(str(key))
         self._worker = None
         self._install_next()
 

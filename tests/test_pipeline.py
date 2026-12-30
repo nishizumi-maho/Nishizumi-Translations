@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from jp2subs import audio, pipeline, translation
+from jp2subs import audio, io, pipeline, translation
 from jp2subs.asr.base import AsrError, SpeechModel
 from jp2subs.models import RawSegment, Transcript
 from jp2subs.paths import plan_workdirs, workdir_for
@@ -78,6 +78,52 @@ def _job(source: Path, workdir: Path, **fields) -> PipelineJob:
     return PipelineJob(source=source, workdir=workdir, glossary="", synopsis="", **fields)
 
 
+def _english(files: dict[Path, Path], **fields) -> list[pipeline.JobResult]:
+    jobs = [_job(source, work, translate=True, target_languages=["en"], **fields) for source, work in files.items()]
+    return PipelineRunner().run_all(jobs)
+
+
+class Quota:
+    """A service that answers *each_day* lines and then no more until the next day."""
+
+    batch_size = 1
+    name = "quota"
+
+    def __init__(self, each_day):
+        self.each_day = each_day
+        self.sent: list[str] = []
+        self.next_day()
+
+    def next_day(self):
+        self.left = self.each_day
+
+    def translate(self, lines, target, **_):
+        if not self.left:
+            raise translation.TranslationError("the quota is used up")
+        self.left -= 1
+        self.sent += [f"{target.code} {line}" for line in lines]
+        return [f"{self.name} {line}" for line in lines]
+
+    def close(self):
+        pass
+
+
+@pytest.fixture
+def talk(stub, monkeypatch):
+    """Let every file have that many lines."""
+
+    def set_length(count: int, last: str = "") -> None:
+        heard = [RawSegment(n * 2.0, n * 2.0 + 1.5, f"{number}番です。") for n, number in enumerate("一二三四五六七八九十"[:count])]
+        heard += [RawSegment(count * 2.0, count * 2.0 + 6.0, last)] if last else []
+        monkeypatch.setattr(pipeline.asr, "recognise", lambda *_: Transcript(heard, count * 2.0 + 8))
+
+    return set_length
+
+
+def _use(monkeypatch, translator) -> None:
+    monkeypatch.setattr(translation, "build_provider", lambda engine, cfg=None, on_log=None: translator)
+
+
 def test_a_full_run(stub, media, tmp_path):
     work = tmp_path / "work"
     job = _job(media("ep1.mp3"), work, generate_romaji=True, translate=True, target_languages=["en", "ja"], bilingual=True)
@@ -102,29 +148,137 @@ def test_a_failing_translation_does_not_cost_the_transcription(stub, media, tmp_
     assert "Could not translate to English. the free quota is used up" in result.problems[0]
 
 
-def test_translated_lines_are_not_paid_for_twice(stub, media, tmp_path):
-    source, work, sent = media("ep1.mp3"), tmp_path / "w", []
-    stub.batch_size = 1
+def test_translated_lines_are_not_paid_for_twice(stub, media, tmp_path, monkeypatch):
+    source, work, service = media("ep1.mp3"), tmp_path / "w", Quota(1)
+    _use(monkeypatch, service)
+    [first] = _english({source: work})
+    assert first.problems == [
+        "Could not translate to English. the quota is used up. 1 of 2 lines are done. Start again and it continues from there."
+    ]
+    service.next_day()
+    [second] = _english({source: work})
+    assert service.sent == ["en お茶です。", "en ありがとう。"] and second.problems == []
+    assert "quota お茶です。" in (work / "subs_en.srt").read_text("utf-8")
 
-    def translate(lines, target, **_):
-        if stub.fail_for:
-            stub.fail_for = set() if sent else stub.fail_for
-            if sent:
-                raise translation.TranslationError("the connection was lost")
-        sent.extend(lines)
-        return [f"EN {line}" for line in lines]
+    service.each_day = 9
+    service.next_day()
+    # Finished, and nothing is different this time.
+    [third] = _english({source: work})
+    assert third.problems == [] and (work / "subs_en.srt") in third.outputs and len(service.sent) == 2
+    # Somebody who does want another try, or another name for somebody.
+    _english({source: work}, translate_again=True)
+    assert len(service.sent) == 4
+    job = _job(source, work, translate=True, target_languages=["en"])
+    job.glossary = "お茶 = green tea"
+    PipelineRunner().run(job)
+    assert len(service.sent) == 6
 
-    stub.translate = translate
-    stub.fail_for = {"en"}
-    first = PipelineRunner().run(_job(source, work, translate=True, target_languages=["en"]))
-    assert "1 of 2 lines were done by then" in first.problems[0]
-    second = PipelineRunner().run(_job(source, work, translate=True, target_languages=["en"]))
-    assert sent == ["お茶です。", "ありがとう。"] and second.problems == []
-    assert "EN お茶です。" in (work / "subs_en.srt").read_text("utf-8")
 
-    # Finished, so another run is a wish for a new translation.
-    PipelineRunner().run(_job(source, work, translate=True, target_languages=["en"]))
-    assert len(sent) == 4
+def test_a_queue_is_paid_for_once(stub, media, tmp_path, monkeypatch):
+    # Files that were done used to be sent again whenever a later one had failed.
+    queue = {media(f"ep{n}.mp3"): tmp_path / str(n) for n in (1, 2, 3)}
+    service = Quota(2)
+    _use(monkeypatch, service)
+    for day in (1, 2, 3):
+        service.next_day()
+        results = _english(queue)
+        assert [bool(result.problems) for result in results] == [n > day for n in (1, 2, 3)]
+        assert len(service.sent) == day * 2
+
+    # Neither when a file is added later.
+    service.next_day()
+    queue[media("ep4.mp3")] = tmp_path / "4"
+    assert not any(result.problems for result in _english(queue)) and len(service.sent) == 8
+
+
+def test_every_language_keeps_what_it_has(stub, media, tmp_path, monkeypatch):
+    service, source = Quota(3), media("ep1.mp3")
+    _use(monkeypatch, service)
+    for languages in (["en", "es"], ["en"], ["es", "en"]):  # Spanish breaks off, and is left out once
+        service.next_day()
+        result = PipelineRunner().run(_job(source, tmp_path / "w", translate=True, target_languages=languages))
+        assert len(result.problems) == (languages == ["en", "es"])
+    assert len(service.sent) == 4
+
+
+def test_starting_over_is_about_the_languages_that_are_asked_for(stub, media, tmp_path, monkeypatch):
+    service, source, work = Quota(99), media("ep1.mp3"), tmp_path / "w"
+    _use(monkeypatch, service)
+
+    def start(*languages, **fields):
+        before = len(service.sent)
+        PipelineRunner().run(_job(source, work, translate=bool(languages), target_languages=list(languages), **fields))
+        return service.sent[before:]
+
+    assert len(start("en", "es")) == 4
+    assert [line[:2] for line in start("en", translate_again=True)] == ["en", "en"]
+    assert start(translate_again=True) == [] and start("en", "es") == []
+    # What a run is not about stays in master.json, for "jp2subs export".
+    start("en")
+    assert set(io.load_master(work / "master.json").segments[0].translations) == {"en", "es"}
+
+
+def test_half_a_translation_is_never_in_the_document(media, talk, tmp_path, monkeypatch):
+    talk(5, "昨日は朝から雨だったので、今日は晴れて本当によかったと思います。")
+    source, work, first, other = media("ep1.mp3"), tmp_path / "w", Quota(99), Quota(2)
+    other.name = "other"
+    _use(monkeypatch, first)
+    _english({source: work})
+
+    def texts():
+        return {segment.translations.get("en", "")[:5] for segment in io.load_master(work / "master.json").segments}
+
+    _use(monkeypatch, other)
+    [failed] = _english({source: work})
+    assert "2 of 6 lines are done" in failed.problems[0] and texts() == {"quota"}
+    # Back to the first one, which has done all of it.
+    _use(monkeypatch, first)
+    _english({source: work})
+    assert len(first.sent) == 6
+
+    # Cut in another way, without translating: rather nothing than the few lines that are left.
+    PipelineRunner().run(_job(source, work, line_length=8))
+    assert texts() == {""}
+    # Only the long line is another one now, and none is when it is as before.
+    [result] = _english({source: work}, line_length=8)
+    assert result.problems == [] and texts() == {"quota"}
+    assert len(first.sent) > 6 and not any("番です" in line for line in first.sent[6:])
+    sent = len(first.sent)
+    _english({source: work})
+    assert len(first.sent) == sent
+
+
+def test_a_translator_that_answers_nothing_costs_the_other_ones_lines_nothing(media, talk, tmp_path, monkeypatch):
+    talk(10)
+    source, work, good = media("ep1.mp3"), tmp_path / "w", Quota(6)
+    _use(monkeypatch, good)
+    _english({source: work})
+
+    silent = Quota(99)
+    silent.name = "silent"
+    silent.translate = lambda lines, target, **_: [""] * len(lines)
+    _use(monkeypatch, silent)
+    [failed] = _english({source: work})
+    # These lines were not done by the one that failed, and it would not go on from there.
+    assert "None of the first" in failed.problems[0] and "are done" not in failed.problems[0]
+
+    good.next_day()
+    _use(monkeypatch, good)
+    [result] = _english({source: work})
+    assert result.problems == [] and len(good.sent) == 10
+    assert (work / "subs_en.srt").read_text("utf-8").count("quota") == 10
+
+
+def test_translations_that_cannot_be_kept_are_still_written(stub, media, tmp_path, monkeypatch):
+    def full(memory):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(translation.Memory, "save", full)
+    log = []
+    job = _job(media("ep1.mp3"), tmp_path / "w", translate=True, target_languages=["en"])
+    result = PipelineRunner(PipelineCallbacks(on_log=log.append)).run(job)
+    assert result.problems == [] and (tmp_path / "w" / "subs_en.srt").exists()
+    assert any("translations.json could not be saved" in line for line in log)
 
 
 def test_a_file_that_cannot_be_written_does_not_cost_the_translation(stub, media, tmp_path, monkeypatch):
@@ -144,7 +298,7 @@ def test_a_file_that_cannot_be_written_does_not_cost_the_translation(stub, media
     assert "en subtitles could not be written" in first.problems[0]
 
     monkeypatch.setattr(pipeline.subtitles, "update_subtitles", real)
-    assert PipelineRunner().run(_job(source, work, translate=True, target_languages=["en"])).problems == []
+    assert PipelineRunner().run(_job(source, work, **job)).problems == []
     assert len(sent) == 4  # two lines, two languages
 
 
@@ -253,6 +407,22 @@ def test_corrected_subtitles_survive_the_next_run(stub, media, tmp_path):
     assert (work / "subs_ja.srt.bak2").read_text("utf-8") == "and once more"
 
 
+def test_what_is_saved_is_on_the_disk(tmp_path, monkeypatch):
+    # After a power cut the file could be there under its new name, full of zeros.
+    flushed = []
+
+    def flush(handle):
+        flushed.append(handle)
+        raise OSError("not on this drive")
+
+    monkeypatch.setattr(io.os, "fsync", flush)
+    io.write_json({"a": "茶"}, tmp_path / "x.json")
+    io.replace_output(tmp_path / "subs.srt", b"1", {})
+    assert len(flushed) == 2
+    assert (tmp_path / "x.json").read_text("utf-8") == '{\n  "a": "茶"\n}'
+    assert [path.name for path in sorted(tmp_path.iterdir())] == ["subs.srt", "x.json"]
+
+
 def test_a_recording_of_the_users_own_is_left_alone(stub, media, tmp_path):
     own = media("audio.wav")
     PipelineRunner().run(_job(media("interview.mp4"), tmp_path))
@@ -318,6 +488,8 @@ def test_a_folder_of_an_earlier_run_stays_with_its_file(stub, media, tmp_path):
     (tmp_path / "s1").rename(tmp_path / "moved")
     (tmp_path / "moved" / "ep1.mkv").replace(media("library/s1/ep1.mkv"))
     assert plan_workdirs([tmp_path / "library/s1/ep1.mkv"], collected) == [collected / "ep1"]
+    # The first one is gone, and the other show is still another show.
+    assert plan_workdirs([tmp_path / "other/s1/ep1.mkv"], collected) == [collected / "ep1_mkv"]
 
     # Version 2 did not write down which file it was.
     (done.workdir / "master.json").write_text(
@@ -332,6 +504,18 @@ def test_the_folder_of_the_videos_as_output_folder(stub, media, tmp_path):
 
     assert workdir_for(first, tmp_path) == tmp_path
     assert workdir_for(second, tmp_path) == tmp_path / "ep2"
+
+
+def test_a_file_finds_its_folder_alone_and_among_others(stub, media, tmp_path):
+    first, second, new = media("ep1.mkv"), media("ep2.mkv"), media("ep3.mkv")
+    together, alone = tmp_path / "together", tmp_path / "alone"
+    for source, folder in zip([first, second], plan_workdirs([first, second], together), strict=True):
+        PipelineRunner().run(_job(source, folder))
+    PipelineRunner().run(_job(second, workdir_for(second, alone)))
+
+    assert workdir_for(second, together) == together / "ep2"
+    assert workdir_for(new, together) == together
+    assert plan_workdirs([first, second], alone) == [alone / "ep1", alone]
 
 
 def test_a_chosen_folder_keeps_the_subtitles_of_another_file(stub, media, tmp_path):

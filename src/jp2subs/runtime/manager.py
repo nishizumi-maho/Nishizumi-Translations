@@ -43,9 +43,6 @@ _SKIP_NAMES = {".gitattributes", ".gitignore"}
 _CT2_CONFIG = "config.json"
 _CT2_WEIGHTS = "model.bin"
 
-#: Marks which exact download a half-finished folder belongs to.
-_STAGING_NOTE = ".jp2subs-download"
-
 #: Microsoft's C++ runtime, which the engine needs and Windows does not include.
 _VC_RUNTIME = ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")
 
@@ -85,10 +82,6 @@ class ComponentManager:
             self._manifest_cache = store.read_manifest()
         return self._manifest_cache
 
-    def _write_manifest(self) -> None:
-        store.ensure_dirs()
-        store.write_manifest(self._manifest())
-
     def _record(self, key: str, path: Path, *, version: str = "", component: Component | None = None) -> None:
         entry = {
             "path": str(path),
@@ -106,8 +99,7 @@ class ComponentManager:
                 entry["unpacked"] = {
                     item.relative_to(path).as_posix(): sha256_of(item) for item in path.rglob("*") if item.is_file()
                 }
-        self._manifest()[key] = entry
-        self._write_manifest()
+        self._manifest_cache = store.change_manifest(key, entry)
 
     # -- custom (searched) models ----------------------------------------
 
@@ -150,8 +142,8 @@ class ComponentManager:
         return next((item for item in self.custom_components() if item.key == key), None)
 
     def _forget(self, key: str) -> None:
-        if self._manifest().pop(key, None) is not None:
-            self._write_manifest()
+        if key in store.read_manifest():
+            self._manifest_cache = store.change_manifest(key, None)
 
     def refresh(self) -> None:
         """Drop cached manifest state so the next read hits disk."""
@@ -177,35 +169,52 @@ class ComponentManager:
                 record["path"] = path
                 changed = True
         if changed:
-            self._write_manifest()
+            store.write_manifest(self._manifest())
+
+    def relocate(
+        self, target: str | Path | None, *, move: bool, on_progress: store.MoveProgress | None = None
+    ) -> store.Relocation:
+        """Use another folder from now on, with or without what is installed. ``None`` is the default one."""
+
+        self.refresh()
+        unlisted = {item.key: self.install_path(item) for item in self._unlisted()} if move else {}
+        done = store.set_data_dir(target, move_existing=move, unlisted=unlisted, on_progress=on_progress)
+        self.rebase()
+        return done
+
+    def _unlisted(self) -> list[Component]:
+        """What works although the list does not have it: put there by hand, or lost from the list by version 2.
+
+        It may just as well belong to another program. So the app uses it, but
+        never deletes it.
+        """
+
+        known = store.own_folders(store.data_dir())
+        found = [item for item in catalog.everything() if self.install_path(item) not in known]
+        return [item for item in found if self._state(item) == "installed"]
 
     # -- paths ------------------------------------------------------------
 
     def install_path(self, item: Component) -> Path:
         """The folder a component owns. Removing it removes the component."""
 
-        name = item.key.split(":", 1)[-1]
-        if item.kind is ComponentKind.MODEL:
-            if item.engine == GGML:
-                return store.models_dir() / GGML / item.model_alias.split(":", 1)[-1]
-            return store.models_dir() / (item.model_alias or catalog.custom_slug(item.repo_id))
-        if item.kind is ComponentKind.TRANSLATION:
-            return store.models_dir() / "translation" / name
-        if item.kind is ComponentKind.ENGINE:
-            return store.tools_dir() / "engine"
-        if item.kind is ComponentKind.ACCELERATION:
-            return store.tools_dir() / "cuda"
-        return store.tools_dir() / name
+        return store.data_dir() / item.place
 
     def _staging(self, item: Component) -> Path:
         final = self.install_path(item)
         return final.with_name(final.name + ".incomplete")
 
+    def _aside(self, item: Component) -> Path:
+        """Where the copy that is being replaced waits until the new one is in place."""
+
+        final = self.install_path(item)
+        return final.with_name(final.name + ".old")
+
     def _arrived(self, item: Component) -> int:
         """Bytes of an unfinished download."""
 
         staging = self._staging(item)
-        return max(0, store.dir_size(staging) - store.dir_size(staging / _STAGING_NOTE))
+        return max(0, store.dir_size(staging) - store.dir_size(staging / store.DOWNLOAD_NOTE))
 
     def main_file(self, item: Component) -> Path | None:
         """The weights of a single-file model."""
@@ -283,38 +292,55 @@ class ComponentManager:
         engine = self.whisper_tools() is not None
         return [item for item in self.installed_models() if item.engine != GGML or engine]
 
-    def missing_required(self) -> list[Component]:
-        """Components without which the app cannot do its job."""
+    def missing_required(self, model: str = "") -> list[Component]:
+        """Components without which the app cannot do its job.
+
+        With *model*, the one that is about to be used. Otherwise any model
+        that can run will do, also one from the user's own disk.
+        """
 
         missing: list[Component] = []
         if not _has_ffmpeg():
             missing.append(catalog.ffmpeg_component())
-        if self.usable_models() or self._own_model_is_ready():
-            return missing
         engine = catalog.engine_component()
-        installed = self.installed_models()
-        if any(item.engine == GGML for item in installed) and engine:
+        chosen = self.speech_model(model)
+        if self._can_run(chosen.engine) if chosen else self.ready_models():
+            return missing
+        waiting = chosen or self._own_model() or any(item.engine == GGML for item in self.installed_models())
+        if waiting and engine:
             return [*missing, engine]  # the model is there, only its engine is not
         recommended = catalog.component(catalog.recommended_model_key())
-        if recommended:
+        if recommended and self._state(recommended) != "installed":
             if recommended.engine == GGML and engine and not self.whisper_tools():
                 missing.append(engine)
             missing.append(recommended)
         return missing
 
-    def _own_model_is_ready(self) -> bool:
-        """Whether the settings name a model from the user's own disk that can run."""
+    def _own_model(self):
+        """The model from the user's own disk that the settings name, if it is there."""
 
         from ..config import load_config
 
-        own = local_model(load_config().defaults.model_size)
-        return bool(own) and (own[0] != GGML or self.whisper_tools() is not None)
+        name = load_config().defaults.model_size
+        return self.speech_model(name) if local_model(name) else None
+
+    def _can_run(self, engine: str) -> bool:
+        return engine != GGML or self.whisper_tools() is not None
+
+    def ready_models(self) -> list[tuple[str, str]]:
+        """Every speech model that can run now: its name in the settings, and one for people."""
+
+        found = [(item.model_alias, f"{item.name} ({item.engine_label})") for item in self.usable_models()]
+        own = self._own_model()
+        if own and self._can_run(own.engine):
+            found.append((own.name, f"{Path(own.path).name} (from this computer)"))
+        return found
 
     def is_ready(self) -> bool:
         return not self.missing_required()
 
     def total_size(self) -> int:
-        return store.used_space()
+        return store.used_space() + sum(store.dir_size(self.install_path(item)) for item in self._unlisted())
 
     # -- speech models ----------------------------------------------------
 
@@ -589,8 +615,8 @@ class ComponentManager:
         if item.custom and item.key not in self._manifest():
             # Not in the catalog, so without a note nobody would know what a
             # download that was interrupted belongs to.
-            self._manifest()[item.key] = {"path": str(self.install_path(item)), **_description(item)}
-            self._write_manifest()
+            entry = {"path": str(self.install_path(item)), **_description(item)}
+            self._manifest_cache = store.change_manifest(item.key, entry)
         final = self.install_path(item)
         staging = self._staging(item)
         steps = {
@@ -610,7 +636,7 @@ class ComponentManager:
         final.parent.mkdir(parents=True, exist_ok=True)
         # The old copy steps aside first. That fails at once, and harmlessly,
         # when something in it is in use.
-        aside = final.with_name(final.name + ".old")
+        aside = self._aside(item)
         store.remove_path(aside)
         try:
             if final.exists():
@@ -623,7 +649,7 @@ class ComponentManager:
             if aside.exists():
                 aside.rename(final)
             raise
-        (final / _STAGING_NOTE).unlink(missing_ok=True)
+        (final / store.DOWNLOAD_NOTE).unlink(missing_ok=True)
         with suppress(OSError):
             store.remove_path(aside)
         self._record(item.key, final, version=version, component=item)
@@ -636,6 +662,7 @@ class ComponentManager:
             raise ValueError(f"Unknown component: {key}")
         store.remove_path(self._staging(item))
         store.remove_path(self.install_path(item))
+        store.remove_path(self._aside(item))
         self._forget(item.key)
 
     def discard_partial(self, key: str) -> None:
@@ -675,7 +702,7 @@ class ComponentManager:
         """Keep a partial download only when it is a piece of this exact version."""
 
         wanted = "\n".join([item.key, item.revision, *(f"{f.name} {f.sha256}" for f in item.files)])
-        note = staging / _STAGING_NOTE
+        note = staging / store.DOWNLOAD_NOTE
         try:
             same = note.read_text(encoding="utf-8") == wanted
         except OSError:
@@ -746,7 +773,7 @@ class ComponentManager:
         for archive in archives:
             extract_archive(archive, staging, on_progress=on_progress, label=item.name)
         shutil.rmtree(downloads, ignore_errors=True)
-        note = staging / _STAGING_NOTE
+        note = staging / store.DOWNLOAD_NOTE
         kept = note.read_text(encoding="utf-8")
         note.unlink()
         flatten_single_root(staging)
@@ -936,7 +963,7 @@ def _prune_ffmpeg(root: Path) -> None:
     """Drop everything except the ffmpeg/ffprobe binaries and their libraries."""
 
     for item in list(root.rglob("*")):
-        if not item.is_file() or item.name == _STAGING_NOTE:
+        if not item.is_file() or item.name == store.DOWNLOAD_NOTE:
             continue
         stem = item.stem.lower()
         suffix = item.suffix.lower()

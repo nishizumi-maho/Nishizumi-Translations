@@ -16,9 +16,12 @@ from __future__ import annotations
 
 import wave
 from array import array
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import cached_property
+from itertools import pairwise
+from math import inf
 from pathlib import Path
 
 from ..models import Word
@@ -45,6 +48,7 @@ class SpeechMap:
         self.sure = _clip(sure, duration)
         self.faint = _clip(faint, duration) if faint is not None else self.sure
         self._starts = [a for a, _ in self.sure]
+        self._faint_starts = [a for a, _ in self.faint]
 
     def __bool__(self) -> bool:
         return bool(self.faint)
@@ -70,6 +74,19 @@ class SpeechMap:
             index -= 1
         return None
 
+    def begins_between(self, start: float, end: float) -> bool:
+        """Whether any voice, however faint, begins inside the span."""
+
+        return any(
+            bisect_right(starts, start) < bisect_left(starts, end) for starts in (self._starts, self._faint_starts)
+        )
+
+    def next_voice(self, moment: float) -> float:
+        """When a voice begins next, or the moment itself when none does."""
+
+        index = bisect_left(self._faint_starts, moment)
+        return self._faint_starts[index] if index < len(self._faint_starts) else moment
+
     def region_at(self, moment: float, slack: float = 0.0) -> Region | None:
         for a, b in self.sure:
             if a - slack <= moment <= b + slack:
@@ -79,7 +96,7 @@ class SpeechMap:
     def bounds(self, start: float, end: float) -> Region:
         """First and last moment of voice inside a span, or the span itself."""
 
-        inside = [(max(a, start), min(b, end)) for a, b in self._voices() if b > start and a < end]
+        inside = [(max(a, start), min(b, end)) for a, b, _sure in self._voices if b > start and a < end]
         return (inside[0][0], inside[-1][1]) if inside else (start, end)
 
     def chunks(self, level: Loudness | None = None) -> list[Region]:
@@ -107,41 +124,47 @@ class SpeechMap:
             out.append((start, self.duration))
         return out
 
-    def _voices(self) -> list[Region]:
-        """Every voice: the sure ones, and faint ones with no sure one near, such as a whisper."""
+    @cached_property
+    def _voices(self) -> list[tuple[float, float, bool]]:
+        """Start, end and whether it is a sure one. Faint ones count when no sure one is near, such as a whisper."""
 
         extra = [
-            (a, b) for a, b in self.faint
+            (a, b, False) for a, b in self.faint
             if b - a >= 0.3 and not any(start < b and end > a for start, end in self.sure)
         ]  # fmt: skip
-        return sorted([*self.sure, *extra])
+        return sorted([*((a, b, True) for a, b in self.sure), *extra])
 
     def clips(self, longest: float = 15.0) -> list[Region]:
-        """Phrase-sized pieces for models that only behave on short audio."""
+        """Phrase-sized pieces for models that only behave on short audio.
 
-        joined: list[list[float]] = []
-        for a, b in self._voices():
-            if joined and a - joined[-1][1] < 0.35:
-                joined[-1][1] = b
-            else:
-                joined.append([a, b])
-        queue = [(max(0.0, a - 0.15), min(self.duration, b + 0.15)) for a, b in joined]
+        A piece never holds both kinds of voice. Its text would seem to begin
+        with the faint sound in front of it, a second or more too early.
+        """
+
+        phrases: list[tuple[float, float, bool]] = []
+        for start, end, sure in self._voices:
+            if phrases and phrases[-1][2] == sure and start - phrases[-1][1] < 0.35:
+                start = phrases.pop()[0]
+            phrases.append((start, end, sure))
         out: list[Region] = []
-        while queue:
-            start, end = queue.pop(0)
-            if end - start <= longest:
-                out.append((start, end))
-                continue
-            # Too long: cut at the pause nearest the middle, or in the middle.
-            middle = (start + end) / 2
-            pauses = [
-                (resumed + paused) / 2
-                for (_, paused), (resumed, _) in zip(self.sure, self.sure[1:], strict=False)
-                if start + 1 < (resumed + paused) / 2 < end - 1
-            ]
-            cut = min(pauses, key=lambda value: abs(value - middle)) if pauses else middle
-            queue[:0] = [(start, cut), (cut, end)]
+        for index, (start, end, _sure) in enumerate(phrases):
+            before = phrases[index - 1][1] if index else -inf
+            after = phrases[index + 1][0] if index + 1 < len(phrases) else inf
+            # Some air around it, but never more than half the way to its neighbour.
+            first = max(0.0, start - 0.15, (before + start) / 2)
+            last = min(self.duration, end + 0.15, (end + after) / 2)
+            out += self._in_pieces(first, last, longest)
         return out
+
+    def _in_pieces(self, start: float, end: float, longest: float) -> list[Region]:
+        """Cut at the pause nearest the middle, or in the middle, until every piece is short enough."""
+
+        if end - start <= longest:
+            return [(start, end)]
+        middle = (start + end) / 2
+        pauses = [(one[1] + other[0]) / 2 for one, other in pairwise(self._voices)]
+        cut = min((p for p in pauses if start + 1 < p < end - 1), key=lambda p: abs(p - middle), default=middle)
+        return [*self._in_pieces(start, cut, longest), *self._in_pieces(cut, end, longest)]
 
 
 def _clip(regions: Sequence[Region], duration: float) -> list[Region]:
@@ -182,6 +205,8 @@ class TimeMap:
 
     #: Start in the shortened audio, start in the original, length.
     pieces: list[tuple[float, float, float]]
+    #: The silence each piece still begins with. PADDING where nobody says.
+    leads: Sequence[float] = ()
 
     def __post_init__(self) -> None:
         self._starts = [piece[0] for piece in self.pieces]
@@ -199,14 +224,19 @@ class TimeMap:
     def span(self, start: float, end: float) -> Region:
         """Map a word whose two ends are both only roughly right.
 
-        Both go to the side of a cut that holds the middle of the word. Mapped
-        one by one, a word next to a cut would last as long as what was cut.
+        Both go to one side of a cut. Mapped one by one, a word next to a cut
+        would last as long as what was cut. A word begins where the one before
+        it ended, however long the pause, so its end is what tells: one that
+        gets well into the silence before the next voice belongs to that voice.
         """
 
         if not self.pieces:
             return start, end
-        index = max(0, bisect_right(self._starts, (start + end) / 2) - 1)
-        return self._within(index, start), self._within(index, end)
+        first, last = (max(0, bisect_right(self._starts, moment) - 1) for moment in (start, end))
+        lead = self.leads[last] if self.leads else PADDING
+        if last > first and end - self._starts[last] <= lead / 2:
+            last -= 1
+        return self._within(last, start), self._within(last, end)
 
     def _within(self, index: int, moment: float) -> float:
         short, real, length = self.pieces[index]
@@ -246,10 +276,11 @@ def wav_duration(path: str | Path) -> float:
         return handle.getnframes() / handle.getframerate()
 
 
-def condense(source: Path, target: Path, chunks: Sequence[Region]) -> TimeMap:
+def condense(source: Path, target: Path, chunks: Sequence[Region], speech: SpeechMap | None = None) -> TimeMap:
     """Write only *chunks* of a WAV to *target* and return how to map times back."""
 
     pieces: list[tuple[float, float, float]] = []
+    leads: list[float] = []
     with wave.open(str(source), "rb") as reader, wave.open(str(target), "wb") as writer:
         writer.setparams(reader.getparams())
         rate = reader.getframerate()
@@ -262,6 +293,7 @@ def condense(source: Path, target: Path, chunks: Sequence[Region]) -> TimeMap:
                 continue
             reader.setpos(first)
             pieces.append((position / rate, first / rate, count / rate))
+            leads.append(speech.next_voice(start) - start if speech else PADDING)
             remaining = count
             while remaining > 0:
                 block = reader.readframes(min(remaining, rate * 60))
@@ -270,4 +302,4 @@ def condense(source: Path, target: Path, chunks: Sequence[Region]) -> TimeMap:
                 writer.writeframes(block)
                 remaining -= len(block) // frame
             position += count
-    return TimeMap(pieces)
+    return TimeMap(pieces, leads)

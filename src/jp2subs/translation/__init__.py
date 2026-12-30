@@ -14,6 +14,7 @@ from .engine import (
 )
 from .languages import LANGUAGES, SOURCE, Language, deepl_supported, get, resolve_many
 from .lines import parse_numbered
+from .memory import Memory
 from .providers import DeepLProvider, LocalProvider, OfflineProvider, OpenAICompatibleProvider
 
 __all__ = [
@@ -26,6 +27,7 @@ __all__ = [
     "LOCAL",
     "Language",
     "LocalProvider",
+    "Memory",
     "OFFLINE",
     "OPENAI",
     "OfflineProvider",

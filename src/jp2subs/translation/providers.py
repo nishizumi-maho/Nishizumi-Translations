@@ -67,6 +67,10 @@ class LocalProvider:
             log(f"Translating on {self._server.device}.")
         return self._server
 
+    def recipe(self, names: Sequence[tuple[str, str]], synopsis: str) -> tuple:
+        # The name of the file only: its folder changes with a move or a drive letter.
+        return self.name, self.model.name, self.scene > 1 and self.keep_honorifics, names, synopsis
+
     def close(self) -> None:
         if self._server is not None:
             self._server.stop()
@@ -241,6 +245,9 @@ class DeepLProvider:
     def close(self) -> None:
         pass
 
+    def recipe(self, names: Sequence[tuple[str, str]], synopsis: str) -> tuple:
+        return self.name, self.keep_honorifics  # neither names nor synopsis are sent
+
     def translate(
         self,
         lines: Sequence[str],
@@ -363,6 +370,9 @@ class OfflineProvider:
         self._translator = translator
         self._tokenizer = Tokenizer.from_file(str(tokenizer_path))
         return self._translator, self._tokenizer
+
+    def recipe(self, names: Sequence[tuple[str, str]], synopsis: str) -> tuple:
+        return self.name, Path(self.model_dir).name
 
     def close(self) -> None:
         """Release the model so a long queue does not hold gigabytes of RAM."""

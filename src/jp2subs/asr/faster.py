@@ -63,7 +63,7 @@ class FasterWhisper:
             if duration - heard > 2.0:
                 with tempfile.TemporaryDirectory(prefix="jp2subs-") as folder:
                     shorter = Path(folder) / "speech.wav"
-                    times = condense(audio, shorter, chunks)
+                    times = condense(audio, shorter, chunks, speech)
                     samples = read_samples(shorter)
                 hooks.log(f"Skipping {duration - heard:.0f} s without speech.")
 

@@ -128,6 +128,11 @@ _READINGS = {
     "どうして": "ドウシテ", "どうしても": "ドウシテモ", "もしかして": "モシカシテ", "もしかしたら": "モシカシタラ",
     "なんで": "ナンデ", "なんでも": "ナンデモ", "何でも": "ナンデモ", "いつも": "イツモ", "いつでも": "イツデモ",
     "どこでも": "ドコデモ", "だれでも": "ダレデモ", "誰でも": "ダレデモ", "どうでも": "ドウデモ",
+    # Shouted, and then the dictionary finds an interjection and a rest.
+    "おっけー": "オッケー", "うっそ": "ウッソ", "うっま": "ウッマ", "うっめえ": "ウッメエ", "うっめー": "ウッメー", "うっざい": "ウッザイ",
+    "あっぶね": "アッブネ", "あっぶねえ": "アッブネエ", "あっぶない": "アッブナイ", "おっそい": "オッソイ", "さっむ": "サッム", "ねっむ": "ネッム", "ねっむい": "ネッムイ",
+    "はっやい": "ハッヤイ", "むっずい": "ムッズイ", "いやっほー": "イヤッホー", "ひゃっほー": "ヒャッホー", "ひゃっはー": "ヒャッハー",
+    "うっほー": "ウッホー",
     "何人": "ナンニン", "何時": "ナンジ", "何様": "ナニサマ", "何気": "ナニゲ", "女学園": "ジョガクエン", "女学院": "ジョガクイン",
 }  # fmt: skip
 #: The same, but only where a sentence or a clause begins.
@@ -199,30 +204,73 @@ def _with_stand_ins(text: str, names: dict[str, str]) -> tuple[str, dict[int, st
 
     if not names:
         return text, {}
-    patterns = []
-    for name in sorted(names, key=len, reverse=True):
-        # Rei is not in pureiyaa: a name in katakana has to stand on its own.
-        whole = all(_is_katakana(ch) for ch in name)
-        patterns.append(rf"(?<![ァ-ヺー]){re.escape(name)}(?![ァ-ヺー])" if whole else re.escape(name))
     out, places, position = "", {}, 0
-    words = [(item.begin(), item.end()) for item in _dictionary().tokenizer().tokenize(text) if not item.is_oov()]
-    for match in re.finditer("|".join(patterns), text):
-        start, end = match.span()
-        if any(a <= start and end <= b and b - a > end - start for a, b in words):
-            continue  # part of a longer word: りん is not in りんご
+    words = list(_dictionary().tokenizer().tokenize(text))
+    for match in re.finditer("|".join(map(re.escape, sorted(names, key=len, reverse=True))), text):
+        if not _is_the_name(text, *match.span(), words):
+            continue
         out += text[position : match.start()]
         if out[-1:].isascii() and out[-1:].isalnum():  # letters next to each other become one word
             out += " "
         places[len(out)] = names[match.group()]
         out += _STAND_IN
         position = match.end()
+        while text[position : position + 1] == "ー":  # ルフィー, somebody calls
+            position += 1
         if text[position : position + 1].isascii() and text[position : position + 1].isalnum():
             out += " "
     return out + text[position:], places
 
 
+#: In the dictionary's own measure of how unlikely a sentence is. Tried on 80
+#: names in 46 sentences each: anything from 3000 to 4000 does about as well.
+_MUCH_WORSE = 3500
+
+
+def _is_the_name(text: str, start: int, end: int, words) -> bool:
+    """Whether these letters are the name, and not a piece of something else that is spelled the same."""
+
+    if any((word.begin(), word.end()) == (start, end) for word in words):
+        return True
+    if any(word.begin() <= start and end <= word.end() and not word.is_oov() for word in words):
+        return False  # りん is not in りんご
+    if all(_is_katakana(ch) for ch in text[start:end]):
+        # レイ is not in プレイヤー, but who calls ルフィー！ does mean ルフィ.
+        return not _is_katakana(text[start - 1 : start]) and not re.match("ー*[ァ-ヺ]", text[end:])
+    if all("ぁ" <= ch <= "ゖ" or ch == "ー" for ch in text[start:end]):
+        # はな is not in それはない. A name that no dictionary knows is split
+        # anywhere, so where the words begin says little.
+        at = next(word for word in words if word.begin() <= start < word.end())
+        before = next((word for word in words if word.end() == start), None)
+        clause = before is None or before.part_of_speech()[0] in ("補助記号", "空白")
+        if at.begin() == start and (clause or at.part_of_speech()[0] not in ("助詞", "助動詞")):
+            return True
+        # Does the sentence read about as well with a name every dictionary has?
+        split = _dictionary().tokenizer().tokenize
+        return split(f"{text[:start]}花子{text[end:]}").get_internal_cost() - split(text).get_internal_cost() <= _MUCH_WORSE
+    return True
+
+
 def _is_katakana(ch: str) -> bool:
     return "ァ" <= ch <= "ヺ" or ch == "ー"
+
+
+def _takes_da(token: _Token) -> bool:
+    """Whether a past だ can follow, as in 死んだ and 急いだ."""
+
+    return token.is_a("動詞") and "".join(token.pos[5:6]).endswith(("撥音便", "イ音便"))
+
+
+def _past_apart(tokens: list[_Token]) -> list[_Token]:
+    """死んだって ends in the past だ and って, not in the だって of 俺だって."""
+
+    out: list[_Token] = []
+    for token in tokens:
+        if token.surface == "だって" and out and _takes_da(out[-1]):
+            out.append(_Token("だ", "ダ", ("助動詞", "*", "*", "*", "助動詞-タ", "終止形-一般")))
+            token = _Token("って", "ッテ", ("助詞", "副助詞"))
+        out.append(token)
+    return out
 
 
 def _tokenize(text: str, names: dict[int, str]) -> list[_Token]:
@@ -258,7 +306,7 @@ def romanize(text: str, names: Sequence[tuple[str, str]] = ()) -> str:
     # A small tsu that ends an exclamation is a catch in the voice, not a sound.
     text = re.sub(r"[っッ]+(?=$|[\s、。,.!?…」』）)ー〜~])", "", text)
     known = {unicodedata.normalize("NFKC", source): spelled for source, spelled in names if source and _is_latin(spelled)}
-    return _joined(_words(_corrected(_tokenize(*_with_stand_ins(text, known)))))
+    return _joined(_words(_corrected(_past_apart(_tokenize(*_with_stand_ins(text, known))))))
 
 
 def _is_latin(text: str) -> bool:
@@ -274,14 +322,11 @@ def _corrected(tokens: list[_Token]) -> list[_Token]:
     while index < len(tokens):
         for end in range(min(len(tokens), index + _LONGEST_READING), index, -1):
             surface = "".join(token.surface for token in tokens[index:end])
-            if surface == "方" and tokens[index].is_a("接尾辞"):  # tabekata
-                continue
-            ten_minutes = surface == "十分" and _is_ten_minutes(tokens, index, end)
             opening = index == 0 or tokens[index - 1].is_a("補助記号", "空白")
             reading = _READINGS.get(surface) or (_OPENINGS.get(surface) if opening else None)
-            if ten_minutes:
+            if surface == "十分" and _is_ten_minutes(tokens, index, end):
                 reading = "ジュップン"
-            if reading:
+            if reading and _is_the_expression(surface, tokens, index, end):
                 kind = tokens[index].pos
                 if end - index > 1 or kind[0] == "接尾辞":
                     kind = ("名詞", "普通名詞")
@@ -291,7 +336,7 @@ def _corrected(tokens: list[_Token]) -> list[_Token]:
                 index = end
                 break
         else:
-            used = _number(tokens, index, out)
+            used = _in_time(tokens, index, out) or _number(tokens, index, out)
             if not used:
                 out.append(_what(tokens, index))
                 used = 1
@@ -299,12 +344,47 @@ def _corrected(tokens: list[_Token]) -> list[_Token]:
     return out
 
 
+def _is_the_expression(surface: str, tokens: list[_Token], start: int, end: int) -> bool:
+    """Whether the words there are the expression, and not others that happen to be next to each other."""
+
+    after = tokens[end] if end < len(tokens) else None
+    if end - start > 1 and tokens[start].pos[4:5] == ("助動詞-タ",) and start and _takes_da(tokens[start - 1]):
+        return False  # shinda kara, not shin dakara
+    if surface == "方":
+        return not tokens[start].is_a("接尾辞")  # tabekata
+    if surface == "どうして" and after is not None and after.pos[4:5] == ("助動詞-ナイ",):
+        return True  # why is it not there
+    if surface in ("どうして", "それじゃ"):
+        return tokens[end - 1].is_a("助詞")  # dou shitemasu, sore ja nai
+    if surface == "それなら":
+        return after is None or after.surface != "ば"  # sore naraba
+    if surface == "すると":  # suru to ii yo
+        return after is None or not after.is_a("動詞", "形容詞", "助詞", "助動詞") and after.pos[2:3] != ("サ変可能",)
+    return True
+
+
+def _in_time(tokens: list[_Token], index: int, out: list[_Token]) -> int:
+    """十分間に合う is *juubun maniau*. The dictionary sees ten minutes in it: 十, 分間, に, 合う."""
+
+    words = tokens[index : index + 4]
+    if [word.surface for word in words[:3]] != ["十", "分間", "に"] or len(words) < 4:
+        return 0
+    if not words[3].surface.startswith("合") or not words[3].is_a("動詞"):  # 合図 is a signal
+        return 0
+    out.append(_Token("十分", "ジュウブン", ("名詞", "普通名詞")))
+    out.append(_Token("間に" + words[3].surface, "マニ" + words[3].kana, words[3].pos))
+    return 4
+
+
 def _is_ten_minutes(tokens: list[_Token], start: int, end: int) -> bool:
     """十分 is *juppun* next to other words about time, and *juubun* (plenty) otherwise."""
 
     before = tokens[start - 1].surface if start else ""
     after = tokens[end].surface if end < len(tokens) else ""
-    return before in ("時", "あと", "約") or after in ("前", "後", "間", "以内", "おき", "ごと", "くらい", "ぐらい", "ほど")
+    if before == "時":  # ano toki juubun, but sanji juppun
+        hour = tokens[start - 2].surface[-1:] if start > 1 else ""
+        return hour.isdigit() or hour in _NUMERALS
+    return before in ("あと", "約") or after in ("前", "後", "間", "以内", "おき", "ごと", "くらい", "ぐらい", "ほど")
 
 
 def _what(tokens: list[_Token], index: int) -> _Token:
@@ -313,17 +393,33 @@ def _what(tokens: list[_Token], index: int) -> _Token:
     token = tokens[index]
     following = tokens[index + 1] if index + 1 < len(tokens) else None
     if token.surface == "何":
-        short = following is not None and following.is_a("助詞", "助動詞", "接尾辞")
-        if short and following.surface.startswith(("だ", "で", "と", "の", "な", "っ", "て", "じ", "や")):
-            return _Token("何", "ナン", token.pos)
-        return _Token("何", "ナニ", token.pos)
+        short = following is not None and (
+            following.is_a("助詞", "助動詞", "接尾辞")
+            and following.surface.startswith(("だ", "で", "と", "の", "な", "っ", "て", "じ", "や"))
+            or following.pos[2:3] == ("助数詞可能",)
+            or following.surface in _COUNTED
+        )
+        return _Token("何", "ナン" if short else "ナニ", token.pos)
     if token.surface == "達":
         return _Token("達", "タチ", ("接尾辞", "名詞的"))
-    if token.surface == "金" and following and following.surface in ("が", "を", "は", "も", "の", "と", "に", "ない", "なら"):
-        # Money. The metal, kin, is in compounds; the dictionary thinks of a Mr Kim.
-        return _Token("金", "カネ", ("名詞", "普通名詞"))
-    if token.surface == "側" and not token.is_a("接尾辞") and following and following.surface == "に":
-        return _Token("側", "ソバ", token.pos)
+    loose = token.surface == "金" and not token.is_a("接尾辞")  # not the kin of hokenkin
+    if loose and following and (following.is_a("助詞", "助動詞") or following.surface == "ない"):
+        # Money is kane, the metal is kin. The dictionary thinks of a Mr Kim.
+        after, then = (tokens[index + step].surface if index + step < len(tokens) else "" for step in (2, 3))
+        made_of = after.startswith("作") or after in ("でき", "出来") and then in ("て", "た", "てる")
+        metal = (
+            after in ("銀", "銅")
+            or following.surface == "の" and after in _GOLDEN
+            or following.surface == "で" and made_of
+            or index > 0 and tokens[index - 1].pos[1:2] == ("数詞",)
+        )  # fmt: skip
+        return _Token("金", "キン" if metal else "カネ", ("名詞", "普通名詞"))
+    if token.surface == "側" and following and following.surface == "に":
+        # Kimi no soba ni, zutto soba ni; but hantaigawa ni, and yowai gawa ni.
+        before = tokens[index - 1] if index else None
+        apart = ("助詞", "副詞", "連体詞", "接頭辞", "感動詞", "接続詞", "補助記号", "空白")
+        if before is None or before.is_a(*apart) or before.pos[2:3] == ("副詞可能",):
+            return _Token("側", "ソバ", ("名詞", "普通名詞"))
     if token.surface == "人" and index and tokens[index - 1].pos[1:3] == ("固有名詞", "地名"):
         return _Token("人", "ジン", token.pos)
     if token.is_a("助詞"):
@@ -377,7 +473,7 @@ def _number(tokens: list[_Token], index: int, out: list[_Token]) -> int:
         out.append(_Token("分", "ブン", ("接尾辞", "助数詞")))
         return end - index + 1
     if counter.surface == "日":
-        name = _DAYS.get(value, _read_number(value) + "ニチ") if digits != "何" else "ナンニチ"
+        name = spelled + "ニチ" if question in _HOW_MANY else _DAYS.get(value, _read_number(value) + "ニチ")
         spelled, unit = (digits, "ニチ" if name.endswith("ニチ") else "カ") if literal else (name, "")
     else:
         reading = _COUNTER_READINGS.get(counter.surface, counter.kana)
@@ -396,6 +492,11 @@ def _is_fraction(tokens: list[_Token], index: int) -> bool:
     rest = [token.surface for token in tokens[index + 1 : index + 3]]
     return len(rest) == 2 and rest[0] == "の" and (rest[1][0].isdigit() or rest[1][0] in _NUMERALS)
 
+
+#: Nouns that are counted without the dictionary saying so: nan shurui.
+_COUNTED = frozenset(("種類", "部屋", "試合", "世紀", "文字", "連勝", "回転", "学期", "世代"))
+#: What is made of gold and not of money.
+_GOLDEN = frozenset(("時計", "指輪", "ネックレス", "メダル", "斧", "卵", "髪", "冠", "延べ棒"))
 
 #: Digits and units in one, the usual way to write a large number: 306万5000.
 _MIXED = re.compile(r"(?:[\d,.]*\d[十百千万億兆]+)+(?:[\d,]+)?")
@@ -424,6 +525,9 @@ def _mixed_number(tokens: list[_Token], index: int, out: list[_Token]) -> int:
     counter = tokens[index + 1] if index + 1 < len(tokens) else None
     if counter is None or not _is_counter(counter):
         return 1
+    if counter.surface == "分" and _is_fraction(tokens, index + 1):
+        out.append(_Token("分", "ブン", ("接尾辞", "助数詞")))
+        return 2
     reading = _COUNTER_READINGS.get(counter.surface, "ニチ" if counter.surface == "日" else counter.kana)
     out.append(_Token(counter.surface, _with_counter(round(total), "", reading, True)[1], ("接尾辞", "助数詞")))
     return 2
@@ -529,6 +633,10 @@ _MARKS = {
 }  # fmt: skip
 
 
+#: Single kana that double after a small っ. Not な, や and the vowels: えっ、やだ.
+_ENDS_OF_SHOUTS = frozenset("かきくけこさしすせそたちつてとはひふへほまみむめもらりるれろがぎぐげござじずぜぞだでどばびぶべぼぱぴぷぺぽ")
+
+
 def _words(tokens: list[_Token]) -> list[_Word]:
     """Attach endings and suffixes to the words they belong to."""
 
@@ -554,6 +662,12 @@ def _words(tokens: list[_Token]) -> list[_Word]:
 
         last = words[-1] if words and not words[-1].mark else None
         attach = last is not None and previous is not None and (glue or _belongs(previous, token, last))
+        if attach and glue:
+            # えっ is a word, unlike the すっ of すっごい. Only a particle clings
+            # to it, atto iu ma ni, and what is no word by itself: umma.
+            name = token.literal and token.is_a("名詞") and token.pos[1] == "固有名詞"
+            clings = token.is_a("助詞") or token.surface in _ENDS_OF_SHOUTS
+            attach = not name and (clings or not previous.is_a("感動詞"))
         if token.is_a("接尾辞") and last is not None and token.kana in _HONORIFICS and previous is not None:
             last.text, last.kana = last.text + kana_to_romaji(last.kana) + "-", ""
             attach = True

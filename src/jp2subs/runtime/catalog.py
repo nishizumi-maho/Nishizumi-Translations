@@ -90,6 +90,20 @@ class Component:
         return sum(item.size for item in self.files) or self.approx_size
 
     @property
+    def place(self) -> str:
+        """The folder it goes into, below the data folder."""
+
+        if self.kind is ComponentKind.MODEL:
+            if self.engine == GGML:
+                return f"models/ggml/{self.model_alias.split(':', 1)[-1]}"
+            return f"models/{self.model_alias or custom_slug(self.repo_id)}"
+        if self.kind is ComponentKind.TRANSLATION:
+            return f"models/translation/{self.key.split(':', 1)[-1]}"
+        return {ComponentKind.ENGINE: "tools/engine", ComponentKind.ACCELERATION: "tools/cuda"}.get(
+            self.kind, f"tools/{self.key.split(':', 1)[-1]}"
+        )
+
+    @property
     def engine_label(self) -> str:
         return {GGML: "any graphics card or CPU", CT2: "NVIDIA or CPU"}.get(self.engine, "")
 
@@ -627,10 +641,12 @@ def custom_slug(repo_id: str) -> str:
 def all_components() -> tuple[Component, ...]:
     """What the app offers on this computer."""
 
-    return tuple(item for item in _everything() if can_run(item.engine) and not item.retired)
+    return tuple(item for item in everything() if can_run(item.engine) and not item.retired)
 
 
-def _everything() -> tuple[Component, ...]:
+def everything() -> tuple[Component, ...]:
+    """What the app offers or used to offer, on any computer."""
+
     items: list[Component] = [ffmpeg_component()]
     for extra in (engine_component(),):
         if extra:
@@ -643,7 +659,7 @@ def _everything() -> tuple[Component, ...]:
 
 
 def component(key: str) -> Component | None:
-    return next((item for item in _everything() if item.key == key), None)
+    return next((item for item in everything() if item.key == key), None)
 
 
 def model_for_alias(alias: str) -> Component | None:

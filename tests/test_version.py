@@ -53,10 +53,21 @@ def test_an_update_starts_from_a_clean_program_folder():
 
 
 def test_uninstalling_only_deletes_a_folder_that_is_all_ours():
-    known = [set(found.split("|")) for found in re.findall(r"'\|([a-z.|]+)\|'", SCRIPT)]
-
-    assert {store.MANIFEST, *store._FOLDERS, "desktop.ini"} in known
-    assert store._FOLDERS["models"] in known and store._FOLDERS["tools"] in known
+    checked = {
+        (place.replace("\\", "/"), frozenset(filter(None, known.split("|"))), listed)
+        for place, known, listed in re.findall(r"HasStrangers\(Folder, '(.*?)', '(.*?)', (\w+|'')\)", SCRIPT)
+    }
+    # What lies where a component goes counts as ours only when the list has it.
+    assert checked == {
+        ("", frozenset({store.MANIFEST, store.MANIFEST + ".tmp", "desktop.ini", *store._FOLDERS}), "''"),
+        ("models", frozenset({"ggml", "translation"}), "List"),
+        ("models/ggml", frozenset(), "List"),
+        ("models/translation", frozenset(), "List"),
+        ("tools", frozenset(), "List"),
+        ("cache", frozenset(name.split("/")[1] for name in store._WORKSPACES), "''"),
+    }
+    assert {place for place, _known, listed in checked if listed == "List"} == set(store._PLACES)
+    assert store.DOWNLOAD_NOTE in SCRIPT
     before, after = SCRIPT.split("DelTree(DataDir", 1)
     assert "HoldsOtherFiles(DataDir)" in before.rsplit("procedure", 1)[1] and "DelTree" not in after
 

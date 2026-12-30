@@ -166,24 +166,39 @@ begin
   end;
 end;
 
-// Whether the folder holds anything that is neither in Known, as |a|b|, nor
-// named in Listed, the text of the app's list of what it installed.
-function HasStrangers(const Folder, Known, Listed: String): Boolean;
+// Whether something in one of the app's folders is its own: a name in Known, as
+// |a|b|, a component on the app's list, or a download that says it is ours.
+function IsOurs(const Folder, Name, Known, Listed, List: String): Boolean;
+var
+  Component, Ending: String;
+begin
+  Component := Name;
+  Ending := ExtractFileExt(Name);
+  // A download that is not finished, or a copy that was replaced.
+  if (Ending = '.incomplete') or (Ending = '.old') then
+    Component := ChangeFileExt(Name, '');
+  Result := (Name = '.') or (Name = '..') or
+    (Pos('|' + Name + '|', Known) > 0) or
+    (Pos(Listed + Component + '"', List) > 0) or
+    ((Ending = '.incomplete') and FileExists(Folder + Name + '\.jp2subs-download'));
+end;
+
+// Whether one of the app's folders, such as models\ggml, holds anything else.
+function HasStrangers(const DataDir, Place, Known, List: String): Boolean;
 var
   Found: TFindRec;
-  Name: String;
+  Folder, Listed: String;
 begin
   Result := False;
-  if FindFirst(AddBackslash(Folder) + '*', Found) then
+  Folder := AddBackslash(AddBackslash(DataDir) + Place);
+  // As the list spells it: "D:\\jp2subs\\models\\ggml\\small"
+  Listed := '\' + Place + '\';
+  StringChangeEx(Listed, '\', '\\', True);
+  if FindFirst(Folder + '*', Found) then
   begin
     try
       repeat
-        Name := Lowercase(Found.Name);
-        // An unfinished download.
-        if Copy(Name, Length(Name) - 10, 11) = '.incomplete' then
-          Name := Copy(Name, 1, Length(Name) - 11);
-        if (Name <> '.') and (Name <> '..') and (Pos('|' + Name + '|', Known) = 0) and
-           (Pos('\' + Name + '"', Listed) = 0) then
+        if not IsOurs(Folder, Lowercase(Found.Name), Known, Listed, List) then
           Result := True;
       until not FindNext(Found);
     finally
@@ -193,24 +208,22 @@ begin
 end;
 
 // Whether a folder holds things that the app did not put there. Plenty of
-// programs keep a folder called "models", so what is in it counts as well.
+// programs call a folder "models" or "tools", so what is in them counts, and
+// only the app's list of what it installed makes it ours.
 function HoldsOtherFiles(const Folder: String): Boolean;
 var
-  List: AnsiString;
+  Raw: AnsiString;
+  List: String;
 begin
-  if not LoadStringFromFile(AddBackslash(Folder) + 'components.json', List) then
-    List := '';
-  Result := HasStrangers(Folder, '|components.json|models|tools|cache|desktop.ini|', '') or
-    HasStrangers(AddBackslash(Folder) + 'models', '|ggml|translation|', Lowercase(String(List))) or
-    HasStrangers(AddBackslash(Folder) + 'tools', '|ffmpeg|engine|cuda|', '');
-end;
-
-// The same for a folder that is new to the app. Other programs have a folder
-// called "models" as well; the list next to it is what makes it ours.
-function BelongsToOthers(const Folder: String): Boolean;
-begin
-  Result := HoldsOtherFiles(Folder) or
-    (DirExists(AddBackslash(Folder) + 'models') and not FileExists(AddBackslash(Folder) + 'components.json'));
+  List := '';
+  if LoadStringFromFile(AddBackslash(Folder) + 'components.json', Raw) then
+    List := Lowercase(String(Raw));
+  Result := HasStrangers(Folder, '', '|components.json|components.json.tmp|models|tools|cache|desktop.ini|', '') or
+    HasStrangers(Folder, 'models', '|ggml|translation|', List) or
+    HasStrangers(Folder, 'models\ggml', '', List) or
+    HasStrangers(Folder, 'models\translation', '', List) or
+    HasStrangers(Folder, 'tools', '', List) or
+    HasStrangers(Folder, 'cache', '|asr|updates|', '');
 end;
 
 procedure InitializeWizard;
@@ -247,7 +260,7 @@ begin
     // drive with the models is not plugged in today.
     if CompareText(Chosen, ShownDataDir) = 0 then
       Exit;
-    if BelongsToOthers(Chosen) then
+    if HoldsOtherFiles(Chosen) then
     begin
       Chosen := AddBackslash(Chosen) + 'jp2subs';
       if MsgBox('That folder already holds other files. Setup will use a new one inside it, ' +

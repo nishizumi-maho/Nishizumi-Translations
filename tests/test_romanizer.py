@@ -39,17 +39,35 @@ CASES = {
     "それは水でも、だから飲んだ": "sore wa mizu de mo, dakara nonda",
     # The past tense is one word, the copula is not.
     "死んだ人が飲んだのは水だ": "shinda hito ga nonda no wa mizu da",
+    "頼んだから急いだけど、死んだって": "tanonda kara isoida kedo, shinda tte",
+    "どうしてますか？どうして泣いてるの？": "dou shitemasu ka? doushite naiteru no?",
+    "それじゃない。それじゃ、また": "sore ja nai. soreja, mata",
+    "するといいよ。すると、彼が": "suru to ii yo. suruto, kare ga",
+    "すると約束した。すると突然": "suru to yakusoku shita. suruto totsuzen",
+    "どうしてないの？どうしてたの？": "doushite nai no? dou shiteta no?",
+    "黙れだって？": "damare datte?",
     "何言ってるの？何だと、何人いる": "nani itteru no? nan da to, nannin iru",
     "三時十分です。あと十分だよ": "sanji juppun desu. ato juppun da yo",
     "三分の一、3分の1、三分待って": "sanbun no ichi, 3-bun no 1, sanpun matte",
     "今何時？金がない。側にいて": "ima nanji? kane ga nai. soba ni ite",
     "金メダル、右側に": "kin medaru, migigawa ni",
+    "金で買えない金の時計": "kane de kaenai kin no tokei",
+    "保険金で買った、金でできた指輪": "hokenkin de katta, kin de dekita yubiwa",
+    "君の側に、弱い側に": "kimi no soba ni, yowai gawa ni",
+    "ずっとお側に、今側にいる": "zutto osoba ni, ima soba ni iru",
+    "何種類？何部屋？何食べる？": "nan shurui? nan heya? nani taberu?",
+    "何十日も、数百日ぶりに": "nanjuunichi mo, suuhyakunichiburi ni",
+    "100万分の1、あの時十分だった": "100-manbun no 1, ano toki juubun datta",
+    "もう十分間に合わない": "mou juubun maniawanai",
+    "十分間に合図を送れ": "juppunkan ni aizu o okure",
     # Kana, sokuon and syllabic n.
     "すっごーい！マジかよ": "suggooi! maji ka yo",
     "新宿で親友と禁煙した": "Shinjuku de shin'yuu to kin'en shita",
     "マッチを買って、ちょっと飲もう": "matchi o katte, chotto nomou",
     "ヴァイオリンを弾くのが好き": "vaiorin o hiku no ga suki",
     "あっ、ごめんなさいっ": "a, gomen nasai",
+    "えっ本当？あっという間に": "e hontou? atto iu ma ni",
+    "うっそ！さっむ！えっやだ": "usso! sammu! e ya da",
     # Marks, Latin letters and names.
     "「待て」と彼は言った": '"mate" to kare wa itta',
     "田中さんと山田先輩が来たよ": "Tanaka-san to Yamada senpai ga kita yo",
@@ -74,6 +92,34 @@ def test_the_glossary_spells_names_no_dictionary_knows():
     assert romanize("レイさん、レイはいい子だ、DJレイ達", short) == "Rei-san, Rei wa ii ko da, DJ Rei-tachi"
     # A translation that is not in Latin letters is no help here.
     assert "戦" not in romanize("戦車道", names)
+
+
+@pytest.mark.parametrize(
+    ("text", "name", "expected"),
+    [
+        # The same letters, but across words or as a particle.
+        ("それはないよ", ("はな", "Hana"), "sore wa nai yo"),
+        ("じゃあいくよ", ("あい", "Ai"), "jaa iku yo"),
+        ("好きなのは君だ", ("なのは", "Nanoha"), "suki na no wa kimi da"),
+        ("なのはちゃん、来て", ("なのは", "Nanoha"), "Nanoha-chan, kite"),
+        ("また来るかな", ("るか", "Ruka"), "mata kuru ka na"),
+        ("絶対に許さない", ("さな", "Sana"), "zettai ni yurusanai"),
+        # Hidden between words that are split in the wrong place around it.
+        ("俺がるかを守る", ("るか", "Ruka"), "ore ga Ruka o mamoru"),
+        ("田中るかは強い", ("るか", "Ruka"), "Tanaka Ruka wa tsuyoi"),
+        # A name that no dictionary knows is split anywhere.
+        ("ねずこも来た", ("ねずこ", "Nezuko"), "Nezuko mo kita"),
+        # Somebody who is called, and somebody with a title.
+        ("ルフィー！", ("ルフィ", "Luffy"), "Luffy!"),
+        ("ルフィー助けて", ("ルフィ", "Luffy"), "Luffy tasukete"),
+        ("マスターヨーダ", ("ヨーダ", "Yoda"), "masutaa Yoda"),
+        ("キラーだ", ("キラ", "Kira"), "kiraa da"),
+        # Without a comma after the interjection.
+        ("えっみほちゃん？", ("みほ", "Miho"), "e Miho-chan?"),
+    ],
+)
+def test_a_name_is_told_from_the_same_letters_elsewhere(text, name, expected):
+    assert romanize(text, [name]) == expected
 
 
 @pytest.mark.parametrize("text", ["", "...", "♪♪", "ー", "っ", "你好", "한국어", "🙂"])

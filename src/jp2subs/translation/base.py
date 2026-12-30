@@ -62,6 +62,9 @@ class Provider(Protocol):
         is_cancelled: CancelCheck | None = None,
     ) -> list[str]: ...
 
+    def recipe(self, names: Sequence[tuple[str, str]], synopsis: str) -> tuple:
+        """What of all this shapes a translation. With another recipe, lines are translated anew."""
+
     def close(self) -> None:
         """Free whatever the engine holds: memory, a process, a connection."""
 

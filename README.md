@@ -45,7 +45,7 @@ The graphics card engine and the offline translator are Windows only for now. On
 4. Tick **Translate after transcribing** and choose languages, if you want them.
 5. Click **Start transcription**.
 
-Each file gets a folder of its own, `_jobs/<file name>` next to it unless you choose another place. The Japanese subtitles are written before anything is translated, so a translation service that fails costs nothing; start again and it continues where it stopped. The transcript is kept as well: running the same file again, for another language or a different line length, skips the listening. Subtitles you have corrected by hand in the meantime are put aside as `.bak`.
+Each file gets a folder of its own, `_jobs/<file name>` next to it unless you choose another place. The Japanese subtitles are written before anything is translated, so a translation service that fails costs nothing; start again and it continues where it stopped. Running the same file again, for another language or a different line length, does only what is new. To start over, tick **Listen again** or **Translate again** in the advanced settings, or use `--again`. Subtitles you have corrected by hand in the meantime are put aside as `.bak`.
 
 Under the results you find **lines worth checking**: hard to hear, not translated, or heard where no voice was detected.
 
@@ -189,7 +189,7 @@ The tests use no network, no model and no graphics card. A few run FFmpeg on one
 - `src/jp2subs/gui/`: theme, shared widgets, one module per page
 - `installer/`, `build_executable.py`: packaging
 
-Each run leaves a `master.json` with every line, its times, romaji and translations. See [the example](examples/master.sample.json).
+Each run leaves a `master.json` with every line, its times, romaji and finished translations. See [the example](examples/master.sample.json). `transcript.json` and `translations.json` next to it are what the next run of the same file starts from.
 
 ## License
 

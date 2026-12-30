@@ -191,9 +191,8 @@ class ComponentInstallWorker(Worker):
 
 
 class RelocateWorker(Worker):
-    """Points the app at another folder, carrying the downloads across."""
+    """Points the app at another folder, carrying the downloads across. ``done`` carries a ``Relocation``."""
 
-    #: Bytes moved, bytes in total, current file.
     def __init__(self, target: Path | None, move_existing: bool = True):
         super().__init__()
         self.target = target
@@ -203,13 +202,11 @@ class RelocateWorker(Worker):
         """Ignored: a folder that was moved halfway is worse than waiting."""
 
     def work(self) -> object:
-        from ..runtime import store
-
-        location = store.set_data_dir(self.target, move_existing=self.move_existing, on_progress=self._on_moved)
-        manager.rebase()
-        return location
+        return manager.relocate(self.target, move=self.move_existing, on_progress=self._on_moved)
 
     def _on_moved(self, moved: int, total: int, detail: str) -> None:
+        """Bytes moved, bytes in total, current file."""
+
         self.signals.progress.emit(int(moved * 100 / total) if total else -1)
         self.signals.detail.emit(detail)
 

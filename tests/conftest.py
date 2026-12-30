@@ -63,6 +63,22 @@ def manager(sandbox):
 
 
 @pytest.fixture
+def make_link():
+    """Give a folder a second name, the way people do to keep models on another disk."""
+
+    def make(link: Path, real: Path) -> None:
+        link.parent.mkdir(parents=True, exist_ok=True)
+        if sys.platform.startswith("win"):
+            import _winapi
+
+            _winapi.CreateJunction(str(real), str(link))
+        else:
+            link.symlink_to(real, target_is_directory=True)
+
+    return make
+
+
+@pytest.fixture
 def windows(monkeypatch):
     """Offer what is offered on 64-bit Windows, wherever the tests run."""
 

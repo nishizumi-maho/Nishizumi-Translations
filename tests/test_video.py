@@ -263,18 +263,51 @@ def test_the_japanese_sound_is_extracted(clip, tmp_path):
     assert "jpn" in log[0]
 
 
-def test_sound_that_begins_late_keeps_its_place(real_ffmpeg, tmp_path):
-    late = tmp_path / "late.mkv"
-    command = [real_ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=black:size=64x36:rate=5:duration=1.5"]
-    command += ["-itsoffset", "1", "-f", "lavfi", "-i", "sine=duration=0.5", "-c:v", "mpeg4", "-c:a", "flac", str(late)]
-    subprocess.run(command, check=True, timeout=60)
-    wav = audio.decode(late, tmp_path / "out.wav")
+@pytest.mark.parametrize(("name", "codecs"), [("late.mkv", ("mpeg4", "flac")), ("late.ts", ("mpeg2video", "aac"))])
+@pytest.mark.parametrize("track", [None, 0])
+def test_sound_that_begins_late_keeps_its_place(real_ffmpeg, tmp_path, name, codecs, track):
+    late = tmp_path / name
+    command = [real_ffmpeg, "-v", "error", "-threads", "1", "-f", "lavfi", "-i", "color=black:size=64x64:rate=25:duration=1.5"]
+    command += ["-itsoffset", "1", "-f", "lavfi", "-i", "sine=duration=0.5", "-c:v", codecs[0], "-c:a", codecs[1], str(late)]
+    subprocess.run(command, check=True, timeout=60, stdin=subprocess.DEVNULL)
+    wav = audio.ingest_media(late, tmp_path / "work", track=track, on_log=lambda _line: None)
 
     with wave.open(str(wav), "rb") as handle:
         samples = array("h", handle.readframes(handle.getnframes()))
-    assert len(samples) / 16000 == pytest.approx(1.5, abs=0.05)
+    assert len(samples) / 16000 == pytest.approx(1.5, abs=0.08)
     first = next(index for index, value in enumerate(samples) if abs(value) > 500)
     assert first / 16000 == pytest.approx(1.0, abs=0.05)
+
+
+@pytest.mark.parametrize("level", [False, True])
+def test_a_recording_that_changes_to_stereo_and_back_stays_in_time(real_ffmpeg, tmp_path, level):
+    # Television does that around advertisements. What came after used to be shifted, or to be missing.
+    beep = "sine=f=600:d=1:r=48000,volume='between(t,0.4,0.6)':eval=frame"
+    with (tmp_path / "tv.ts").open("wb") as whole:
+        for number, channels in enumerate("121"):
+            piece = tmp_path / f"{number}.ts"
+            command = [real_ffmpeg, "-v", "error", "-threads", "1", "-f", "lavfi", "-i", beep, "-ac", channels]
+            command += ["-c:a", "aac", "-output_ts_offset", str(number), str(piece)]
+            subprocess.run(command, check=True, timeout=60, stdin=subprocess.DEVNULL)
+            whole.write(piece.read_bytes())
+    wav = audio.decode(tmp_path / "tv.ts", tmp_path / "out.wav", level=level)
+
+    with wave.open(str(wav), "rb") as handle:
+        samples = array("h", handle.readframes(handle.getnframes()))
+    loud = [max(samples[at : at + 160]) > 1000 for at in range(0, len(samples), 160)]
+    begins = [at / 100 for at, now in enumerate(loud) if now and not any(loud[max(0, at - 10) : at])]
+    assert begins == pytest.approx([0.4, 1.4, 2.4], abs=0.15)
+    assert not list(tmp_path.glob("*.mka"))
+
+
+def test_a_track_without_sound_is_named(monkeypatch, tmp_path):
+    source = tmp_path / "silent movie.mkv"
+    source.write_bytes(b"0")
+    monkeypatch.setattr(audio, "run_command", lambda command, *_args, **_kw: Path(command[-1]).write_bytes(b"header"))
+
+    with pytest.raises(RuntimeError, match="silent movie.mkv has no audio that can be read"):
+        audio.decode(source, tmp_path / "out.wav")
+    assert [path.name for path in tmp_path.iterdir()] == [source.name]
 
 
 def test_embedding_keeps_everything_and_labels_the_new_track(clip):

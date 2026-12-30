@@ -20,6 +20,7 @@ from jp2subs.translation import (
     Context,
     DeepLProvider,
     LocalProvider,
+    Memory,
     OpenAICompatibleProvider,
     TranslationError,
     available_engines,
@@ -170,21 +171,27 @@ def test_an_interrupted_translation_continues_where_it_stopped():
             self.left -= 1
             return [f"{self.name}:{line}" for line in super().translate(wanted, target, **options)]
 
-    doc = _doc(8)
+    doc, options = _doc(8), {"glossary": "", "synopsis": "", "memory": Memory()}
     with pytest.raises(TranslationError):
-        translate_document(doc, ["en"], provider=Flaky("first", 3), glossary="", synopsis="")
+        translate_document(doc, ["en"], provider=Flaky("first", 3), **options)
+    # A document only holds what is finished.
+    assert options["memory"].count("en", doc.segments) == 6 and doc.segments[0].translations == {}
     # Another translator starts over, and what the first one left does not count as its own.
     with pytest.raises(TranslationError):
-        translate_document(doc, ["en"], provider=Flaky("second", 1), glossary="", synopsis="")
-    last = Flaky("second", 9)
-    translate_document(doc, ["en"], provider=last, glossary="", synopsis="")
-
+        translate_document(doc, ["en"], provider=Flaky("second", 1), **options)
+    second, first = Flaky("second", 9), Flaky("first", 9)
+    translate_document(doc, ["en"], provider=second, **options)
     assert [segment.translations["en"] for segment in doc.segments] == [f"second:en:行{n}" for n in range(1, 9)]
-    assert len(last.calls) == 3
+    # And going back to the first one costs only what it had left.
+    translate_document(doc, ["en"], provider=first, **options)
+    assert {segment.translations["en"][:5] for segment in doc.segments} == {"first"}
+    assert (len(second.calls), len(first.calls)) == (3, 1)
 
 
 def test_a_translator_without_one_usable_answer_has_failed():
     class Silent(Echo):
+        name = "silent"
+
         def translate(self, wanted, target, **options):
             super().translate(wanted, target, **options)
             return [""] * len(wanted)
@@ -193,8 +200,103 @@ def test_a_translator_without_one_usable_answer_has_failed():
     with pytest.raises(TranslationError, match="None of the first 10 lines came back as English"):
         translate_document(_doc(40), ["en"], provider=silent, glossary="", synopsis="")
     assert len(silent.calls) == 5  # and not 20
+    # Blanks are no progress, and what is finished is not lost to them.
+    doc, options = _doc(40), {"glossary": "", "synopsis": "", "memory": Memory()}
+    translate_document(doc, ["en"], provider=Echo(), **options)
+    with pytest.raises(TranslationError):
+        translate_document(doc, ["en"], provider=silent, block_size=7, **options)
+    assert options["memory"].count("en", doc.segments) == 0 and doc.segments[0].translations["en"] == "en:行1"
     notes = MasterDocument(Meta(source=""), [Segment(1, 0, 1, "♪♪")])
     translate_document(notes, ["en"], provider=Silent(), glossary="", synopsis="")  # nothing to translate in it
+
+
+def test_a_last_line_without_an_answer_is_a_gap_and_not_a_failure():
+    class Tired(Echo):
+        def translate(self, wanted, target, **options):
+            if len(self.calls) == 2:
+                raise TranslationError("gone")
+            return super().translate(wanted, target, **options)
+
+    def silent(wanted, target, **_):
+        asked.append(len(wanted))
+        return [""] * len(wanted)
+
+    doc, options, asked = _doc(6), {"glossary": "", "synopsis": "", "memory": Memory()}, []
+    tired = Tired()
+    with pytest.raises(TranslationError, match="gone"):
+        translate_document(doc, ["en"], provider=tired, **options)
+    tired.translate = silent
+    log = []
+    for _again in range(2):  # and the gap is not asked for every time
+        translate_document(doc, ["en"], provider=tired, on_log=log.append, **options)
+        assert [bool(item.translations["en"]) for item in doc.segments] == [True] * 4 + [False] * 2
+    assert any("2 line(s) could not be translated" in line for line in log) and asked == [2]
+
+    # But a service that has nothing to say for long is out of order, also when it worked before.
+    doc, options = _doc(40), {"glossary": "", "synopsis": "", "memory": Memory()}
+    with pytest.raises(TranslationError, match="gone"):
+        translate_document(doc, ["en"], provider=Tired(), **options)
+    with pytest.raises(TranslationError, match="None of the first 10"):
+        translate_document(doc, ["en"], provider=tired, **options)
+    assert options["memory"].count("en", doc.segments) == 4
+
+
+def test_only_lines_that_are_different_are_sent():
+    doc, options = _doc(9), {"glossary": "", "synopsis": "", "memory": Memory()}
+    translate_document(doc, ["en"], provider=Echo(), **options)
+    doc.segments[3].ja_raw = "直した行"  # corrected by hand
+    doc.segments[7].start += 0.2  # heard again, a little later
+    doc.segments[8:] = [Segment(9, 8.0, 8.4, "行"), Segment(10, 8.4, 8.9, "9")]  # cut in another place
+    echo = Echo()
+    translate_document(doc, ["en"], provider=echo, **options)
+
+    assert [lines for lines, _context in echo.calls] == [("直した行",), ("行", "9")]
+    # With what is around them, as if they had never been away.
+    assert echo.calls[0][1].before[-1] == ("行3", "en:行3") and echo.calls[0][1].after[0] == "行5"
+    assert [item.translations["en"] for item in doc.segments][2:5] == ["en:行3", "en:直した行", "en:行5"]
+    translate_document(doc, ["en"], provider=(again := Echo()), again=True, **options)
+    assert sum(len(lines) for lines, _context in again.calls) == 10
+
+
+def test_a_translation_is_made_anew_when_its_recipe_changes(tmp_path):
+    doc = _doc(3)
+
+    def mark(provider, names="", synopsis=""):
+        return engine._mark(provider, doc, parse_glossary(names), synopsis)
+
+    chat = OpenAICompatibleProvider("key", model="m")
+    assert mark(chat, "行1 = Line one") != mark(chat) != mark(chat, synopsis="A comedy")
+    assert mark(chat, "澪 = Mio") == mark(chat)  # nobody of that name is in it
+    deepl = DeepLProvider("key")
+    assert mark(deepl, "行1 = Line one", "A comedy") == mark(deepl)  # it is told neither
+    on_c, on_d = (LocalProvider(tmp_path / "x", tmp_path / drive / "hy-mt3.gguf") for drive in "cd")
+    assert mark(on_c) == mark(on_d)
+    assert len({mark(chat), mark(deepl), mark(on_c), mark(OpenAICompatibleProvider("key", model="n"))}) == 4
+
+
+def test_the_memory_survives_what_happens_to_files(tmp_path, monkeypatch):
+    path, line = tmp_path / "translations.json", Segment(1, 0.5, 2.0, "お茶\nです。")
+    memory = Memory(path)
+    memory.save()
+    assert not path.exists()  # nothing to say
+    for number in range(8):
+        memory.track("en", f"mark{number}").add(line, f"Tea {number}")
+        memory.save()
+    assert Memory(path).track("en", "mark7").find(Segment(1, 0.6, 2.0, "お茶です。")) == "Tea 7"
+    assert Memory(path).track("en", "mark0").find(line) is None  # the oldest make room
+    memory = Memory(path)
+    for number in range(8):
+        memory.track("en", f"broken{number}")
+    memory.track("es", "mark").add(line, "Té")
+    memory.save()
+    assert Memory(path).track("en", "mark3").find(line) == "Tea 3"  # but not for nothing
+    assert Memory(path).track("en", "mark7").find(Segment(1, 9.0, 9.5, "お茶です。")) is None
+
+    path.write_text('{"en": [1, 2', encoding="utf-8")
+    assert Memory(path).count("en", [line]) == 0
+    monkeypatch.setattr("pathlib.Path.read_bytes", lambda path: (_ for _ in ()).throw(PermissionError(13, "in use")))
+    with pytest.raises(PermissionError):  # going on would pay for everything again
+        Memory(path)
 
 
 def test_stopping_and_wrong_input():
@@ -339,6 +441,30 @@ def test_a_refused_line_does_not_take_the_scene_with_it():
     assert translator.translate(["一", "禁", "三"], EN) == ["T1", "", "T3"]
 
 
+@pytest.mark.parametrize(
+    ("line", "said", "kept"),
+    [
+        ("禁", "I'm sorry, but I can't assist with that.", False),
+        ("我慢できない", "I'm sorry, but I can't assist with that request.", False),
+        ("禁", "I’m unable to provide a translation of this content.", False),
+        ("それは手伝えない。", "I can't help you with that.", True),
+        ("ご依頼はお受けできません。", "We can't fulfill your request.", True),
+        ("これ、訳せない？", "Can't you translate this?", True),
+        ("笑っちゃう", "I can't help laughing.", True),
+        ("行けない", "Sorry, I can't go.", True),
+    ],
+)
+def test_an_apology_is_not_a_translation(line, said, kept):
+    def declines(body, _system):
+        if body is None:
+            return said
+        raise Refused("no")
+
+    translator, _ = _translator(declines)
+    assert translator.translate([line], EN) == [said if kept else ""]
+    assert bool(translator.failures) != kept
+
+
 def test_what_cannot_be_a_translation_is_rejected():
     assert not lines.acceptable("おはよう", "", EN)
     assert not lines.acceptable("おはよう", "おはようございます", EN)
@@ -450,6 +576,32 @@ def test_a_failure_reported_inside_an_answer(chat, monkeypatch):
     client, _ = chat((200, {"error": {"code": 403, "message": "Your input was flagged"}}))
     with pytest.raises(Refused):
         client.complete([])
+
+
+@pytest.mark.parametrize("code", [502, "server_error", None])
+def test_an_answer_that_broke_off_is_asked_for_again(chat, monkeypatch, code):
+    waits = []
+    monkeypatch.setattr("jp2subs.translation.chat.pause", lambda seconds, is_cancelled: waits.append(seconds))
+    error = {"code": code, "message": "The upstream provider went away"}
+    broken = _message("", finish_reason="error", error=error)
+    client, _ = chat(broken, broken, _message("ok"))
+    assert client.complete([]) == "ok" and len(waits) == 2
+
+    # An outage that lasts stops the run with its reason, instead of leaving blank lines behind.
+    client, sent = chat(broken)
+    before = len(sent())
+    with pytest.raises(TranslationError, match="went away") as failure:
+        client.complete([])
+    assert not isinstance(failure.value, Refused) and len(sent()) == before + 6
+
+
+@pytest.mark.parametrize(("code", "kind"), [(400, Refused), (402, TranslationError)])
+def test_an_answer_that_waiting_does_not_mend(chat, code, kind):
+    client, sent = chat(_message("half", finish_reason="error", error={"code": code, "message": "No."}))
+    before = len(sent())
+    with pytest.raises(TranslationError, match=r"No\.") as failure:
+        client.complete([])
+    assert type(failure.value) is kind and len(sent()) == before + 1
 
 
 def test_nothing_at_home_goes_through_a_proxy(chat, monkeypatch):

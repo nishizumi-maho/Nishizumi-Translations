@@ -166,7 +166,7 @@ class WhisperCpp:
             heard = sum(b - a for a, b in chunks)
             if duration - heard > 2.0:
                 name = "speech.wav"
-                times = condense(job / "audio.wav", job / name, chunks)
+                times = condense(job / "audio.wav", job / name, chunks, speech)
                 hooks.log(f"Skipping {duration - heard:.0f} s without speech.")
 
         def on_time(seconds: float, text: str) -> None:

@@ -8,7 +8,6 @@ listening. Running the same file again picks the saved transcript up.
 from __future__ import annotations
 
 import os
-import time
 from collections.abc import Callable, Iterable
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -16,14 +15,11 @@ from pathlib import Path
 
 from . import asr, audio, cues, romanizer, subtitles
 from . import io as io_mod
-from .errtext import message_text
+from .errtext import message_text, sentence
 from .models import MasterDocument, Segment, Transcript
 from .paths import default_workdir_for_input, made_from
 from .process import Cancelled
 from .progress import ProgressEvent, Scale, format_clock, stage_percent, transcribe_time_percent
-
-#: Seconds between saves while translating, for the day the power fails.
-_SAVE_EVERY = 15.0
 
 StageCallback = Callable[[str], None]
 ProgressCallback = Callable[[ProgressEvent], None]
@@ -55,8 +51,10 @@ class PipelineJob:
     threads: int | None = None
     compute_type: str | None = None
     extra_asr_args: dict | None = None
-    #: Listen again even when a transcript of this file is already there.
+    #: Listen again even when a transcript of this file is already there, and
+    #: translate again what was translated before in the same way.
     transcribe_again: bool = False
+    translate_again: bool = False
 
     translate: bool = False
     translate_engine: str = "local"
@@ -113,22 +111,14 @@ class PipelineCallbacks:
 
 
 def _carry_over(earlier: MasterDocument, doc: MasterDocument) -> None:
-    """Take over translations that never made it into a file.
+    """Keep the translations that this run is not about, as long as the lines are the same ones."""
 
-    Only up to the first line that differs: with another line length the text
-    is cut in other places.
-    """
-
-    for code, note in earlier.meta.unfinished.items():
-        mark, _, done = note.partition(":")
-        same = 0
-        for old, new in zip(earlier.segments[: int(done or 0)], doc.segments, strict=False):
-            if old.ja_raw != new.ja_raw or abs(old.start - new.start) > 0.01:
-                break
-            new.translations[code] = old.translations.get(code, "")
-            same += 1
-        if same:
-            doc.meta.unfinished[code] = f"{mark}:{same}"
+    pairs = list(zip(earlier.segments, doc.segments, strict=False))
+    if len(earlier.segments) == len(doc.segments) and all(
+        old.ja_raw == new.ja_raw and abs(old.start - new.start) <= 0.01 for old, new in pairs
+    ):
+        for old, new in pairs:
+            new.translations.update(old.translations)
 
 
 class PipelineRunner:
@@ -196,12 +186,13 @@ class PipelineRunner:
             raise RuntimeError(f"Cannot write to {workdir}. Choose another output folder. ({exc})") from exc
         master_path = workdir / io_mod.DEFAULT_MASTER_NAME
 
+        # Asked before listening, which replaces the transcript that helps to tell.
+        earlier = io_mod.earlier_run(workdir) if made_from(workdir, source) else None
         transcript = self._listen(job, source, workdir)
         doc = cues.build_document(
             transcript, source=str(source.absolute()), layout=cues.Layout(line=job.line_length, lines=job.max_lines)
         )
-        earlier = io_mod.earlier_run(workdir)
-        if earlier and made_from(workdir, source):
+        if earlier:
             doc.meta.written = earlier.meta.written
             _carry_over(earlier, doc)
         if not doc.segments:
@@ -219,10 +210,9 @@ class PipelineRunner:
         translated: list[str] = []
         try:
             if job.languages:
-                translated = self._stage("Translate", lambda: self._translate(job, doc, result, master_path))
+                translated = self._stage("Translate", lambda: self._translate(job, doc, result))
             self._stage("Export", lambda: self._export(job, result, doc, translated, size))
         finally:
-            # Also when it was stopped: translated lines cost time or money.
             io_mod.save_master(doc, master_path)
         result.notes = doc.notes()
         if result.notes:
@@ -323,28 +313,26 @@ class PipelineRunner:
             glossary = load_config().translation.glossary
         romanizer.romanize_segments(doc, names=parse_glossary(glossary), on_progress=self._emit_progress)
 
-    def _translate(self, job: PipelineJob, doc: MasterDocument, result: JobResult, master_path: Path) -> list[str]:
+    def _translate(self, job: PipelineJob, doc: MasterDocument, result: JobResult) -> list[str]:
         """Translate into each language. Returns the ones that worked."""
 
-        from .translation import build_provider, resolve_many, translate_document
+        from .translation import Memory, build_provider, resolve_many, translate_document
 
         languages = resolve_many(job.languages)
         if not doc.segments:
             return []
         try:
+            memory = Memory(result.workdir / io_mod.TRANSLATIONS_NAME)
             provider = build_provider(job.translate_engine, on_log=self._log)
         except Exception as exc:  # noqa: BLE001 - the Japanese subtitles are already safe
             self._problem(result, f"The subtitles were not translated. {exc}")
             return []
         done: list[str] = []
-        saved = time.monotonic()
+        keep = io_mod.now_and_then(lambda: self._save(memory))
 
         def report(event: ProgressEvent, number: int) -> None:
-            nonlocal saved
             self._emit_progress(self._share(event, number, len(languages)))
-            if time.monotonic() - saved > _SAVE_EVERY:
-                io_mod.save_master(doc, master_path)
-                saved = time.monotonic()
+            keep()
 
         try:
             for number, language in enumerate(languages):
@@ -355,6 +343,8 @@ class PipelineRunner:
                         provider=provider,
                         glossary=job.glossary,
                         synopsis=job.synopsis,
+                        memory=memory,
+                        again=job.translate_again,
                         on_progress=lambda event, n=number: report(event, n),
                         on_log=self._log,
                         is_cancelled=lambda: self._cancelled,
@@ -364,24 +354,23 @@ class PipelineRunner:
                 except Exception as exc:  # noqa: BLE001 - try the next language
                     if self._cancelled:
                         raise Cancelled from exc
-                    self._problem(result, f"Could not translate to {language.name}. {exc}{self._salvage(doc, language.code)}")
+                    text = f"Could not translate to {language.name}. {sentence(exc)}"
+                    lines = memory.count(language.code, doc.segments)
+                    if lines:
+                        text += f" {lines} of {len(doc.segments)} lines are done. Start again and it continues from there."
+                    self._problem(result, text)
                 else:
                     done.append(language.code)
         finally:
             provider.close()
+            self._save(memory)  # also when it was stopped: these lines cost time or money
         return done
 
-    @staticmethod
-    def _salvage(doc: MasterDocument, code: str) -> str:
-        """Say what became of the lines that were translated before a failure."""
-
-        done = int(doc.meta.unfinished.get(code, "").partition(":")[2] or 0)
-        if any(segment.translations.get(code) for segment in doc.segments[:done]):
-            return f" {done} of {len(doc.segments)} lines were done by then. Start again and it continues from there."
-        doc.meta.unfinished.pop(code, None)
-        for segment in doc.segments:
-            segment.translations.pop(code, None)
-        return ""
+    def _save(self, memory) -> None:
+        try:
+            memory.save()
+        except OSError as exc:  # no reason to lose the subtitles as well
+            self._log(f"{io_mod.TRANSLATIONS_NAME} could not be saved: {message_text(exc)}")
 
     def _problem(self, result: JobResult, text: str) -> None:
         result.problems.append(text)
@@ -411,8 +400,6 @@ class PipelineRunner:
                     self._write(job, result, doc, "ja", above=lang, size=size)
             except OSError as exc:  # open in another program, say; the next language may still work
                 self._problem(result, f"The {lang} subtitles could not be written: {message_text(exc)}. Start again to retry.")
-            else:
-                doc.meta.unfinished.pop(lang, None)
             self._emit_progress(
                 ProgressEvent("Export", stage_percent("Export", number / len(languages)), "Exporting subtitles...")
             )

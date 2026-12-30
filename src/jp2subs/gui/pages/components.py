@@ -20,6 +20,8 @@ class ComponentRow(QtWidgets.QFrame):
 
     changed = QtCore.Signal()
     install_started = QtCore.Signal()
+    #: The key of something that was not there before.
+    installed = QtCore.Signal(str)
 
     def __init__(self, component: Component, extra: str = "", parent: QtWidgets.QWidget | None = None):
         super().__init__(parent)
@@ -153,8 +155,10 @@ class ComponentRow(QtWidgets.QFrame):
         signals.progress.connect(self._on_progress)
         signals.stage.connect(self._on_stage)
         signals.detail.connect(self._on_detail)
-        signals.done.connect(lambda _key: self._finish())
-        signals.cancelled.connect(self._finish)
+        before = manager.status(self.component.key)
+        new = before is None or not (before.installed or before.damaged)
+        signals.done.connect(lambda _key: self._finish(new))
+        signals.cancelled.connect(lambda: self._finish())
         signals.failed.connect(self._on_failed)
 
         self._stage = ""
@@ -222,10 +226,11 @@ class ComponentRow(QtWidgets.QFrame):
     def _on_detail(self, detail: str) -> None:
         self.detail_label.setText(self._stage + detail)
 
-    @QtCore.Slot()
-    def _finish(self) -> None:
+    def _finish(self, new: bool = False) -> None:
         self._worker = None
         self.refresh()
+        if new:
+            self.installed.emit(self.component.key)
         self.changed.emit()
 
     @QtCore.Slot(str)
@@ -248,6 +253,8 @@ class ComponentsPage(ScrollPage):
     """Everything the app can fetch on the user's behalf, in one place."""
 
     components_changed = QtCore.Signal()
+    #: The key of something that was not there before.
+    component_installed = QtCore.Signal(str)
 
     def __init__(self, parent: QtWidgets.QWidget | None = None):
         super().__init__(
@@ -340,6 +347,7 @@ class ComponentsPage(ScrollPage):
     def _new_row(self, item: Component, extra: str = "") -> ComponentRow:
         row = ComponentRow(item, extra)
         row.changed.connect(self._on_row_changed)
+        row.installed.connect(self.component_installed)
         row.install_started.connect(self._on_install_started)
         row.set_locked(any(other.is_busy for other in self._rows))
         self._rows.append(row)

@@ -143,9 +143,9 @@ def _parser_kind(text: str, lang: str) -> str | None:
         return lang
     if lang == "zh":
         return "zh-Hans"
-    if any("぀" <= ch <= "ヿ" for ch in text):
-        return "ja"
-    return "zh-Hans" if is_cjk(text) else None
+    if not is_cjk(text):  # a translation can keep a word in kana
+        return None
+    return "ja" if any("぀" <= ch <= "ヿ" for ch in text) else "zh-Hans"
 
 
 def phrases(text: str, lang: str) -> list[str]:

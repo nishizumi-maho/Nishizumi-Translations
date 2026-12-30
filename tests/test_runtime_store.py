@@ -58,6 +58,19 @@ def test_remove_path_handles_files_dirs_and_absence(tmp_path):
     assert not target_dir.exists()
 
 
+def test_removing_a_link_leaves_what_is_behind_it(tmp_path, make_link):
+    (tmp_path / "shared").mkdir()
+    (tmp_path / "shared" / "model.bin").write_bytes(b"0")
+    for link in (tmp_path / "small", tmp_path / "large" / "inside"):
+        make_link(link, tmp_path / "shared")
+
+    store.remove_path(tmp_path / "small")
+    store.remove_path(tmp_path / "large")
+
+    assert [path.name for path in tmp_path.iterdir()] == ["shared"]
+    assert (tmp_path / "shared" / "model.bin").exists()
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="other systems delete files that are open")
 def test_remove_path_says_what_is_in_use(tmp_path, monkeypatch):
     monkeypatch.setattr(store.time, "sleep", lambda seconds: None)

@@ -9,7 +9,7 @@ from jp2subs.runtime.catalog import CT2, GGML, GGUF
 
 
 def test_keys_are_unique(windows):
-    keys = [item.key for item in catalog._everything()]
+    keys = [item.key for item in catalog.everything()]
 
     assert len(keys) == len(set(keys))
 

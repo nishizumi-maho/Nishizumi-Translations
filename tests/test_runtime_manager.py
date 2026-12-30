@@ -116,6 +116,35 @@ def test_what_is_still_needed(manager, install, radeon, monkeypatch):
     assert manager.is_ready()
 
 
+def test_a_model_of_the_users_own_is_enough(manager, install, radeon, tmp_path):
+    own = tmp_path / "ggml-custom.bin"
+    own.write_bytes(b"lmgg" + b"0" * 12)
+    settings = config.AppConfig()
+    settings.defaults.model_size = str(own)
+    config.save_config(settings)
+    install("tool:ffmpeg")
+
+    # Its engine is missing, not another model.
+    assert [item.key for item in manager.missing_required()] == ["engine:ggml"] and manager.ready_models() == []
+    install("model:small")
+    assert manager.is_ready() and [item.key for item in manager.missing_required(str(own))] == ["engine:ggml"]
+    install("engine:ggml")
+    assert manager.missing_required(str(own)) == []
+    assert manager.ready_models()[-1] == (str(own), "ggml-custom.bin (from this computer)")
+
+
+def test_nothing_is_asked_for_that_is_there_already(manager, install, monkeypatch, tmp_path):
+    monkeypatch.setattr(catalog, "is_windows", lambda: False)  # there is no engine to offer
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    own = tmp_path / "ggml-custom.bin"
+    own.write_bytes(b"lmgg" + b"0" * 12)
+    install("tool:ffmpeg")
+    recommended = catalog.recommended_model_key()
+    assert [item.key for item in manager.missing_required(str(own))] == [recommended]
+    install(recommended)
+    assert manager.missing_required(str(own)) == []
+
+
 def test_an_ffmpeg_of_the_users_own_is_enough(manager, install, monkeypatch, tmp_path):
     monkeypatch.setattr(config.shutil, "which", lambda name: None)
     install("model:small")
@@ -334,6 +363,7 @@ def test_an_own_model_survives_a_restart(manager):
 
 
 def test_an_unfinished_own_model_is_not_forgotten(manager, server, monkeypatch):
+    monkeypatch.setattr("jp2subs.runtime.download._RETRY_DELAYS", (0, 0, 0))
     server.routes["/model.bin"] = lambda request: request.reply(200, b"0" * 900)
     files = tuple(RemoteFile(name, f"{server.url}/{name}", size) for name, size in (("config.json", 0), ("model.bin", 900)))
     item = catalog.custom_model(REPO, name="Mine", engine=CT2, files=files)

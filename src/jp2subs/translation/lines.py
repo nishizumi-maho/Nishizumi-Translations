@@ -76,6 +76,9 @@ class LineTranslator:
     def close(self) -> None:
         pass
 
+    def recipe(self, names: Sequence[tuple[str, str]], synopsis: str) -> tuple:
+        return self.name, self.client.model, self.keep_honorifics, names, synopsis
+
     def translate(
         self,
         lines: Sequence[str],
@@ -184,7 +187,8 @@ class _Job:
         except (Truncated, Refused):
             return ""
         text = " ".join(text.split()).strip('"“”')
-        return text if acceptable(self.payload[number], text, self.target) else ""
+        source = self.payload[number]
+        return text if acceptable(source, text, self.target) and not declined(source, text) else ""
 
     # -- what goes into it -------------------------------------------------
 
@@ -273,6 +277,26 @@ def parse_numbered(content: str, expected: int) -> list[str]:
         if match and 0 < int(match.group(1)) <= expected:
             results[int(match.group(1)) - 1] = match.group(2).strip()
     return results
+
+
+#: How models put it when they do not want to translate a line.
+_DECLINE = re.compile(
+    r"\b(?:can(?:no|['’])t|can not|unable to|not able to|won['’]t)(?!\s+you\b)\s+(?:\w+\s+){0,2}?"
+    r"(?:assist (?:you )?(?:with|in)\b|help (?:you )?with (?:that|this)\b|translate\b|comply with\b"
+    r"|(?:provide|continue|offer|fulfill?|complete)\b.*\b(?:translation|request|content)\b)",
+    re.IGNORECASE,
+)
+_ABOUT_THE_TASK = re.compile(r"\btranslat|\b(?:this|that) (?:request|content|text)\b", re.IGNORECASE)
+_NEGATION = re.compile(r"な[いくかけ]|ね[えぇー]|ん(?:[。！？!?]|$)|ませ[んぬ]|ぬ|ず|無理|だめ|ダメ|駄目|嫌|いや|イヤ|断")
+
+
+def declined(source: str, text: str) -> bool:
+    """Whether *text* is a refusal to translate *source* and not its translation.
+
+    Characters cannot help each other either, but then the Japanese says so.
+    """
+
+    return bool(_DECLINE.search(text)) and bool(_ABOUT_THE_TASK.search(text) or not _NEGATION.search(source))
 
 
 def _kana(text: str) -> int:

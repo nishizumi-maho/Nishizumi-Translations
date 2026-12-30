@@ -1,6 +1,7 @@
 """The command line, from arguments to exit codes."""
 from __future__ import annotations
 
+import functools
 import json
 import sys
 from pathlib import Path, PureWindowsPath
@@ -65,7 +66,7 @@ def test_run_passes_everything_on(jobs, tmp_path):
     [job] = jobs
     assert job.target_languages == ["en", "pt-BR"] and job.translate and job.translate_engine == "deepl"
     assert (job.generate_romaji, job.bilingual, job.fmt, job.model_size, job.device) == (True, True, "ass", "small", "cpu")
-    assert (job.audio_track, job.transcribe_again, job.copy_next_to_video) == (1, True, True)
+    assert (job.audio_track, job.transcribe_again, job.translate_again, job.copy_next_to_video) == (1, True, True, True)
     assert job.workdir == tmp_path / "_jobs" / "ep [v2] 1"
     # Rich would take [v2] for a colour and swallow it.
     assert "[v2]" in result.output.replace("\n", "")
@@ -153,6 +154,46 @@ def test_a_corrected_track_is_kept(master):
 
     assert "that version is kept as subs_romaji.srt.bak" in _run("romanize", str(master)).output
     assert (master.parent / "subs_romaji.srt.bak").read_text("utf-8") == "corrected by hand"
+
+
+def test_translate_saves_while_it_works(tmp_path, monkeypatch):
+    # The window can be closed, or the power can fail, and then nothing is saved at the end.
+    path = tmp_path / "master.json"
+    save_master(MasterDocument(Meta(source="a.mkv"), [Segment(n, n, n + 0.9, f"行{n}") for n in range(1, 5)]), path)
+    monkeypatch.setattr(cli.io, "now_and_then", functools.partial(cli.io.now_and_then, every=0))
+    lines, seen, broken = tmp_path / "translations.json", [], []
+
+    class Slow:
+        name, batch_size = "slow", 2
+
+        def translate(self, wanted, target, **_):
+            seen.append(lines.read_text("utf-8").count("EN ") if lines.exists() else 0)
+            if len(seen) > 1 and broken:
+                raise RuntimeError("the quota is used up")
+            return [f"EN {line}" for line in wanted]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("jp2subs.translation.engine.build_provider", lambda *_args, **_kw: Slow())
+    result = _run("translate", str(path), "--to", "en")
+    assert result.exit_code == 0, result.output
+    assert seen == [0, 2]
+    # Done, unless it is asked for.
+    _run("translate", str(path), "--to", "en")
+    assert len(seen) == 2
+    _run("translate", str(path), "--to", "en", "--again")
+    assert len(seen) == 4
+
+    # A line that was corrected, and a service that gives up.
+    path.write_text(path.read_text("utf-8").replace("行3", "直した行"), encoding="utf-8")
+    _run("translate", str(path), "--to", "en")
+    assert len(seen) == 5 and "EN 直した行" in (tmp_path / "subs_en.srt").read_text("utf-8")
+    broken.append(True)
+    seen.clear()
+    output = _run("translate", str(path), "--to", "en", "--again").output.replace("\n", " ")
+    assert "2 of 4 lines are done" in output and "Leave --again out next time" in output
+    assert "EN 直した行" in (tmp_path / "subs_en.srt").read_text("utf-8") and "EN 行4" in path.read_text("utf-8")
 
 
 def test_translate_keeps_what_arrived_before_a_failure(master, monkeypatch):
@@ -251,9 +292,34 @@ def test_doctor_says_what_to_do(monkeypatch):
     assert "jp2subs setup" in result.output
 
 
-def test_the_report_is_safe_to_share(monkeypatch):
+def test_a_run_that_starts_over_every_time_never_ends(monkeypatch, tmp_path):
+    source = tmp_path / "a.mkv"
+    source.write_bytes(b"0")
+
+    class Broken:
+        def __init__(self, callbacks):
+            pass
+
+        def run_all(self, queue):
+            return [JobResult(job.source, job.workdir, problems=["5 of 8 lines are done."]) for job in queue]
+
+    monkeypatch.setattr(cli, "PipelineRunner", Broken)
+    assert "Leave --again out next time" in _run("run", str(source), "--to", "en", "--again").output
+    assert "--again" not in _run("run", str(source), "--to", "en").output
+
+
+def test_the_report_is_safe_to_share(monkeypatch, tmp_path):
     keystore.put("deepl", "top-secret:fx")
     assert "top-secret" not in diagnostics.report()
+
+    model = tmp_path / "Clients" / "tanaka-interview.bin"
+    model.parent.mkdir()
+    model.write_bytes(b"lmgg" + b"0" * 12)
+    settings = config.AppConfig()
+    settings.defaults.model_size = str(model)
+    config.save_config(settings)
+    monkeypatch.setattr("jp2subs.runtime.manager.ComponentManager._can_run", lambda self, engine: True)
+    assert "a model from this computer" in diagnostics.report() and "tanaka" not in diagnostics.report()
 
     # Spelled the way Windows does, on whatever system this runs.
     monkeypatch.setattr(diagnostics.Path, "home", classmethod(lambda cls: PureWindowsPath("C:/Users/Maho")))
@@ -285,6 +351,25 @@ def test_the_wizard_builds_a_job(jobs, tmp_path, manager, install):
     [job] = jobs
     assert (job.source, job.workdir) == (source, tmp_path / "out")
     assert (job.generate_romaji, job.target_languages, job.translate_engine, job.fmt) == (True, ["en"], "deepl", "vtt")
+
+
+def test_a_model_from_this_computer_is_enough_everywhere(jobs, tmp_path, manager, install):
+    own = tmp_path / "my model"
+    own.mkdir()
+    (own / "model.bin").write_bytes(b"0")
+    settings = config.AppConfig()
+    settings.defaults.model_size = str(own)
+    config.save_config(settings)
+    install("tool:ffmpeg")
+    source = tmp_path / "a.mp3"
+    source.write_bytes(b"0")
+
+    assert "my model (from this computer)" in _run("setup").output  # and nothing is downloaded
+    [check] = [item for item in diagnostics.checks() if item.name == "Speech model"]
+    assert check.ok and "my model" in check.detail
+    result = _run("wizard", answers=f"{source}\n\n1\n1\n")
+    assert result.exit_code == 0, result.output
+    assert [job.model_size for job in jobs] == [str(own)]
 
 
 def test_the_wizard_needs_a_file_and_a_model(tmp_path):

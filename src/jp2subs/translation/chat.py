@@ -119,8 +119,8 @@ class ChatClient:
                 ) from exc
             problem = _late_error(data)
             if problem:
-                code, text = problem
-                if _OBJECTION.search(text.lower()):
+                code, text, about_this_text = problem
+                if about_this_text or _OBJECTION.search(text.lower()):
                     raise Refused(f"The service refused this text. {text}")
                 if code in _TRY_LATER and waits < _MOST_ATTEMPTS:
                     pause(_backoff(waits), is_cancelled)
@@ -202,14 +202,26 @@ def _backoff(attempt: int) -> float:
     return min(_LONGEST_WAIT, 2.0 * 2**attempt) * random.uniform(0.8, 1.2)
 
 
-def _late_error(data: Any) -> tuple[int, str] | None:
-    """OpenRouter accepts a request with status 200 and may report a failure inside the answer."""
+def _late_error(data: Any) -> tuple[int, str, bool] | None:
+    """A failure inside an answer with status 200, which is how OpenRouter reports one.
 
-    error = data.get("error") if isinstance(data, dict) and not data.get("choices") else None
-    if not isinstance(error, dict):
+    Returns its code, what it says, and whether only this text can be to blame:
+    the model had begun to answer, and it is nothing that passes by waiting.
+    """
+
+    if not isinstance(data, dict):
         return None
-    code = error.get("code")
-    return code if isinstance(code, int) else 0, str(error.get("message") or error)[:300]
+    choice = next((item for item in data.get("choices") or [] if isinstance(item, dict)), {})
+    error = choice.get("error") or data.get("error")
+    if choice.get("finish_reason") != "error" and not isinstance(error, dict):
+        return None
+    details = error if isinstance(error, dict) else {}
+    # The code can also be a word such as "server_error", or missing. Something
+    # that broke off halfway is worth another try then.
+    code = str(details.get("code") or "")
+    number = int(code) if code.isdigit() else 502 if choice else 0
+    text = str(details.get("message") or error or "The answer broke off.")[:300]
+    return number, text, bool(choice) and number not in {*_TRY_LATER, 401, 402}
 
 
 def _read(data: Any) -> str:

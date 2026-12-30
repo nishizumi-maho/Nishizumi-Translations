@@ -67,7 +67,7 @@ BilingualOption = Annotated[bool, typer.Option("--bilingual", help="Also write e
 VadOption = Annotated[bool | None, typer.Option("--vad/--no-vad", help="Leave long stretches without speech out.")]
 LevelOption = Annotated[bool, typer.Option("--level", help="Lift quiet voices before listening.")]
 BeamOption = Annotated[int | None, typer.Option("--beam-size", min=1, max=20, help="Search width of the recogniser.")]
-AgainOption = Annotated[bool, typer.Option("--again", "--force", help="Listen again even when a transcript is saved.")]
+AgainOption = Annotated[bool, typer.Option("--again", "--force", help="Listen and translate again, even when that is saved.")]
 BesideOption = Annotated[bool, typer.Option("--next-to-video", help="Also put the subtitles next to the video.")]
 VerboseOption = Annotated[bool, typer.Option("--verbose", "-v", help="Show every step.")]
 MonoOption = Annotated[bool, typer.Option("--mono", hidden=True, help="Has no effect; audio is always mixed to mono.")]
@@ -224,7 +224,12 @@ def _run_jobs(jobs: Sequence[PipelineJob], *, verbose: bool = False) -> list[Job
             runner = PipelineRunner(PipelineCallbacks(on_stage_progress=update, on_log=log))
             results += runner.run_all([job])
         _report(results[-1])
+        if job.translate_again and results[-1].problems:
+            _mention(_WITHOUT_AGAIN)
     return results
+
+
+_WITHOUT_AGAIN = "Leave --again out next time, or it starts from the beginning."
 
 
 def _report(result: JobResult) -> None:
@@ -291,6 +296,7 @@ def run(
             audio_track=track - 1 if track > 0 else None,
             next_to_video=next_to_video,
             transcribe_again=again,
+            translate_again=again,
         )
         for source, folder in zip(sources, folders, strict=True)
     ]
@@ -346,6 +352,7 @@ def batch(
             beam_size=beam_size,
             next_to_video=next_to_video,
             transcribe_again=again,
+            translate_again=again,
         )
         for source, folder in zip(sources, plan_workdirs(sources, workdir), strict=True)
     ]
@@ -449,11 +456,12 @@ def translate(
     bilingual: BilingualOption = False,
     glossary: Annotated[Path | None, typer.Option(help="File with 'Japanese = translation' lines.")] = None,
     synopsis: Annotated[str | None, typer.Option(help="What the video is about, to help the translator.")] = None,
+    again: Annotated[bool, typer.Option("--again", help="Translate again, even when that is saved.")] = False,
     list_languages: Annotated[bool, typer.Option("--list-languages", hidden=True)] = False,
 ):
     """Translate a master.json and write the subtitles."""
 
-    from .translation import resolve_many, translate_document
+    from .translation import Memory, resolve_many, translate_document
 
     if list_languages:
         languages()
@@ -466,20 +474,38 @@ def translate(
     chosen = engine or config.load_config().translation.provider
     names = ", ".join(language.name for language in targets)
     console.print(f"Translating {len(doc.segments)} line(s) into {names} with [bold]{escape(chosen)}[/bold]")
+    memory = Memory(master.parent / io.TRANSLATIONS_NAME)
+    keep = io.now_and_then(memory.save)
     try:
         with _progress("Translating") as update:
+
+            def report(event) -> None:
+                update(event)
+                keep()
+
             translate_document(
                 doc,
                 targets,
                 engine=chosen,
                 glossary=glossary.read_text(encoding="utf-8-sig") if glossary else None,
                 synopsis=synopsis,
-                on_progress=update,
+                memory=memory,
+                again=again,
+                on_progress=report,
                 on_log=lambda line: console.print(line, style="dim", markup=False, highlight=False),
             )
+    except Exception:
+        for language in targets:
+            lines = memory.count(language.code, doc.segments)
+            if 0 < lines < len(doc.segments):
+                _mention(f"{language.name}: {lines} of {len(doc.segments)} lines are done. Run it again and it continues from there.")
+        if again:
+            _mention(_WITHOUT_AGAIN)
+        raise
     finally:
         # Keeps the languages and lines that did arrive before a failure.
         io.save_master(doc, master)
+        memory.save()
 
     kind = _format(fmt)
     folder = workdir or master.parent
@@ -487,7 +513,6 @@ def translate(
         _write_track(doc, folder / f"subs_{language.code}.{kind}", kind, language.code)
         if bilingual:
             _write_track(doc, folder / f"subs_{language.code}_bilingual.{kind}", kind, "ja", language.code)
-        doc.meta.unfinished.pop(language.code, None)
     io.save_master(doc, master)
 
 
@@ -854,19 +879,11 @@ def components_location(
         _print_location()
         return
 
-    forced = runtime_store.env_override()
-    if forced:
-        raise _fail(f"{runtime_store.ENV_DATA_DIR} is set to {forced} and wins over any saved folder. Clear it first.")
     location = _move_components(None if default else strip_quotes(folder), move=move)
     console.print(f"[green]Components now live in[/green] {_shown(location)}")
 
 
 def _move_components(target: str | None, *, move: bool) -> Path:
-    if target is not None:
-        problem = runtime_store.validate_location(target)
-        if problem:
-            raise _fail(problem)
-
     from .runtime.download import Progress as DownloadProgress
 
     with _progress("Moving components") as update:
@@ -874,9 +891,13 @@ def _move_components(target: str | None, *, move: bool) -> Path:
         def on_progress(moved: int, total: int, detail: str) -> None:
             update(DownloadProgress(label="", percent=int(moved * 100 / total) if total else 0, detail=detail))
 
-        location = runtime_store.set_data_dir(target, move_existing=move, on_progress=on_progress)
-    component_manager.rebase()
-    return location
+        try:
+            done = component_manager.relocate(target, move=move, on_progress=on_progress)
+        except ValueError as exc:
+            raise _fail(str(exc)) from exc
+    for remark in done.remarks():
+        _mention(remark)
+    return done.location
 
 
 def _print_location() -> None:
@@ -954,11 +975,11 @@ def setup(
     else:
         _install_with_progress("tool:ffmpeg")
 
-    usable = component_manager.usable_models()
+    ready = component_manager.ready_models()
     if model.strip().lower() == "none":
         console.print("Skipping the speech model.")
-    elif usable and not model:
-        console.print(f"[green]Speech model already installed:[/green] {', '.join(item.name for item in usable)}")
+    elif ready and not model:
+        console.print(f"[green]Speech model already there:[/green] {escape(', '.join(label for _name, label in ready))}")
     else:
         _install_missing(_resolve_component_key(model) if model else runtime_catalog.recommended_model_key())
 
@@ -1081,19 +1102,17 @@ def wizard(
     source = _ask_path("Audio or video file (Enter opens a file picker)")
     if not source.is_file():
         raise _fail(f"File not found: {source}")
-    usable = component_manager.usable_models()
-    if not usable:
+    ready = component_manager.ready_models()
+    if not ready:
         raise _fail("No speech model is installed. Run 'jp2subs setup' first.")
 
-    workdir = coerce_workdir(
-        strip_quotes(Prompt.ask("Output folder", default=str(default_workdir_for_input(source)), console=console))
-    )
-    model = usable[0].model_alias
-    if len(usable) > 1:
+    folder = strip_quotes(Prompt.ask("Output folder", default=str(default_workdir_for_input(source)), console=console))
+    workdir = workdir_for(source, coerce_workdir(folder))
+    model = ready[0][0]
+    if len(ready) > 1:
         preferred = _speech_model("")
-        names = [(item.model_alias, f"{item.name} ({item.engine_label})") for item in usable]
-        start = next((n for n, (alias, _text) in enumerate(names, start=1) if alias == preferred), 1)
-        model = _choose("Speech model", names, start)
+        start = next((n for n, (name, _label) in enumerate(ready, start=1) if name == preferred), 1)
+        model = _choose("Speech model", ready, start)
     romaji = _choose("Romaji track", [("n", "no"), ("y", "yes")]) == "y"
     targets, engine = _ask_translation()
     fmt = _choose("Subtitle format", [(item, item.upper()) for item in subtitles.FORMATS])

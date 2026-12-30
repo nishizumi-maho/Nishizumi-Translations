@@ -193,7 +193,7 @@ def _join_dots(chars: list[_Char]) -> list[_Char]:
             end += 1
         around = [out[-1].text] if out else []
         around += [chars[end].text] if end < len(chars) else []
-        if end - index > 1 and any(_is_japanese(ch) or ch in "？！。、" for ch in around):
+        if end - index > 1 and any(_is_japanese(ch) or ch in "？！?!。、" for ch in around):
             out.append(_Char("…", chars[index].start, chars[end - 1].end))
             index = end
         else:

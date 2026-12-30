@@ -11,7 +11,7 @@ A rewrite of everything between the file you drop in and the subtitles you get o
 - **Services at a click.** OpenAI, Google Gemini, OpenRouter, Ollama and LM Studio are presets; a button tests them.
 - **Names and context.** Fix how names are written, for translations and romaji, and tell the translator what the video is about.
 - **Lines worth checking** are listed after a run: hard to hear, not translated, or heard where no voice was detected.
-- **Nothing is done twice.** Another language or line length no longer means listening to the file again, and a translation that broke off continues where it stopped.
+- **Nothing is done twice.** Another language or line length no longer means listening to the file again, finished lines are never sent to a translator a second time, and a translation that broke off continues where it stopped. **Listen again** and **Translate again** start over.
 - **Corrections are kept.** A subtitle file that was changed since the app wrote it, or that a video already had, is put aside as `.bak` instead of being overwritten. The Finalize page asks before it replaces anything.
 - Several subtitle files can be embedded at once, burned-in text can be previewed, and the graphics card encodes the video when it can.
 - The Japanese audio track is found in files with several.
