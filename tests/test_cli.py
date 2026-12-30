@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import pytest
 from typer.testing import CliRunner
@@ -253,10 +253,10 @@ def test_doctor_says_what_to_do(monkeypatch):
 
 def test_the_report_is_safe_to_share(monkeypatch):
     keystore.put("deepl", "top-secret:fx")
-    monkeypatch.setattr(diagnostics.Path, "home", classmethod(lambda cls: Path("C:/Users/Maho")))
-    text = diagnostics.report()
+    assert "top-secret" not in diagnostics.report()
 
-    assert "top-secret" not in text
+    # Spelled the way Windows does, on whatever system this runs.
+    monkeypatch.setattr(diagnostics.Path, "home", classmethod(lambda cls: PureWindowsPath("C:/Users/Maho")))
     assert diagnostics.anonymous(r"C:\Users\Maho\x and c:/users/maho/y") == r"~\x and ~/y"
     assert diagnostics.anonymous(r"D:\backup\Maho\z") == r"D:\backup\<user>\z"
 

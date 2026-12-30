@@ -671,12 +671,13 @@ def test_back_to_the_defaults_reaches_every_page(app, boxes):
 def test_a_drive_that_is_plugged_in_later_is_noticed(app, install, monkeypatch):
     install("tool:ffmpeg")
     install("model:small")
-    monkeypatch.setattr(store, "unreachable", lambda: "The drive is not connected.")
-    monkeypatch.setattr(manager_module.ComponentManager, "usable_models", lambda self: [])
-    window = MainWindow()
-    assert not window.transcribe_page.run_btn.isEnabled()
+    # Not monkeypatch.undo(): that would also undo the throwaway profile.
+    with monkeypatch.context() as unplugged:
+        unplugged.setattr(store, "unreachable", lambda: "The drive is not connected.")
+        unplugged.setattr(manager_module.ComponentManager, "usable_models", lambda self: [])
+        window = MainWindow()
+        assert not window.transcribe_page.run_btn.isEnabled()
 
-    monkeypatch.undo()
     monkeypatch.setattr(MainWindow, "isActiveWindow", lambda self: True)
     window.changeEvent(QtCore.QEvent(QtCore.QEvent.Type.ActivationChange))
     assert window.transcribe_page.run_btn.isEnabled()
