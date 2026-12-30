@@ -1,44 +1,66 @@
 """Transcribe page: the main drag-drop-run workflow."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 
-from ...paths import default_workdir_for_input
-from ...runtime import store
+from ... import audio, hardware
+from ...config import AppConfig
+from ...paths import plan_workdirs, workdir_for
+from ...progress import format_clock
+from ...runtime import catalog, store
 from ...runtime.manager import manager
+from ...subtitles import FORMATS
 from .. import icons, theme
 from ..common import (
     Banner,
     Card,
     Collapsible,
+    ComboBox,
     DropZone,
     FileQueue,
     IconButton,
     ScrollPage,
+    SpinBox,
     StageTimeline,
+    ask,
+    boxed,
     browse_files,
+    form_layout,
     hline,
     label,
     reveal,
+    row_of,
+    with_hint,
 )
-from ..state import PipelineJob, load_app_state, persist_app_state
+from ..state import JobResult, PipelineJob, load_app_state, persist_app_state
 from ..workers import PipelineWorker
 
 STAGES = ("Ingest", "Transcribe", "Romanize", "Translate", "Export")
 
+FORMAT_NAMES = {
+    "srt": "SRT: plays everywhere",
+    "vtt": "WebVTT: for web pages",
+    "ass": "ASS: styled, for MKV and burning in",
+}
+
 DOWNLOAD_MORE = "__download_more__"
+USE_OWN = "__use_own__"
+
+#: Where a list entry keeps the path it stands for, and the video it belongs to.
+_PATH = QtCore.Qt.ItemDataRole.UserRole
+_SOURCE = QtCore.Qt.ItemDataRole.UserRole + 1
 
 
 def parse_extra_args(raw: str) -> dict[str, object] | None:
     """Parse ``key=value`` pairs, separated by spaces or newlines."""
 
-    parts = [token.strip() for token in raw.replace("\n", " ").split(" ") if token.strip()]
     payload: dict[str, object] = {}
-    for token in parts:
-        if "=" in token:
-            key, value = token.split("=", 1)
+    for token in raw.split():
+        key, found, value = token.partition("=")
+        if found and key.strip():
             payload[key.strip()] = _parse_extra_value(value.strip())
     return payload or None
 
@@ -49,42 +71,35 @@ def _parse_extra_value(value: str) -> object:
         return True
     if lowered in {"false", "no", "off"}:
         return False
-    try:
-        return int(value)
-    except ValueError:
-        pass
-    try:
-        return float(value)
-    except ValueError:
-        return value
-
-
-def safe_path_component(value: str) -> str:
-    cleaned = "".join(char if char.isalnum() or char in {"-", "_", "."} else "_" for char in value).strip("._")
-    return cleaned or "job"
+    for kind in (int, float):
+        try:
+            return kind(value)
+        except ValueError:
+            continue
+    return value
 
 
 class TranscribePage(ScrollPage):
     """Queue media, pick a model, run the pipeline."""
 
     navigate = QtCore.Signal(str)
+    #: A video and the subtitles made for it, to be put together.
+    finalize_requested = QtCore.Signal(str, list)
+    #: A model from the user's own disk was picked, which can make the app ready.
+    model_chosen = QtCore.Signal()
 
     def __init__(self, parent: QtWidgets.QWidget | None = None):
-        super().__init__(
-            "Transcribe",
-            "Drop Japanese audio or video in and get subtitles out.",
-            parent,
-        )
+        super().__init__("Transcribe", "Drop Japanese audio or video in and get subtitles out.", parent)
         self.cfg = load_app_state()
-        self.pending_jobs: list[PipelineJob] = []
-        self.completed_jobs = 0
-        self.total_jobs = 0
+        self.results: list[JobResult] = []
+        self._pending: list[PipelineJob] = []
+        self._total = 0
         self._worker: PipelineWorker | None = None
-        self._workdir_auto = True
-        self._results: list[Path] = []
         self._current_stage = ""
+        #: Models that could be used when the list was last filled.
+        self._usable = {item.model_alias for item in manager.usable_models()}
 
-        self._build_readiness_banner()
+        self._build_banners()
         self._build_sources_card()
         self._build_options_card()
         self._build_translation_card()
@@ -94,17 +109,26 @@ class TranscribePage(ScrollPage):
         self.content.addStretch(1)
 
         self.refresh_components()
-        self._sync_from_config()
+        self.reload_config()
+
+    @property
+    def is_running(self) -> bool:
+        return self._worker is not None
 
     # -- construction -----------------------------------------------------
 
-    def _build_readiness_banner(self) -> None:
+    def _build_banners(self) -> None:
         self.readiness = Banner("", "warning", "Open Components")
         self.readiness.action_clicked.connect(lambda: self.navigate.emit("components"))
         self.content.addWidget(self.readiness)
 
+        self.engine_tip = Banner("", "accent", "Open Components", dismiss_text="Not now")
+        self.engine_tip.action_clicked.connect(lambda: self.navigate.emit("components"))
+        self.engine_tip.dismissed.connect(self._dismiss_engine_tip)
+        self.content.addWidget(self.engine_tip)
+
     def _build_sources_card(self) -> None:
-        card = Card("Source files", "Drop files anywhere on this panel, or browse.", icon_name="film")
+        card = Card("Source files", "Drop files or folders on this panel, or browse.", icon_name="film")
 
         self.dropzone = DropZone()
         self.dropzone.files_dropped.connect(self._add_sources)
@@ -116,114 +140,110 @@ class TranscribePage(ScrollPage):
         self.queue.setVisible(False)
         card.body.addWidget(self.queue)
 
-        self.queue_actions = QtWidgets.QHBoxLayout()
         self.queue_count = label("", "Faint")
-        self.queue_actions.addWidget(self.queue_count, 1)
-
-        add_btn = IconButton("Add files", "plus")
-        add_btn.clicked.connect(self._choose_sources)
-        remove_btn = QtWidgets.QPushButton("Remove selected")
-        remove_btn.clicked.connect(self._remove_selected)
-        clear_btn = QtWidgets.QPushButton("Clear")
-        clear_btn.clicked.connect(self._clear_sources)
-        for button in (add_btn, remove_btn, clear_btn):
-            self.queue_actions.addWidget(button, 0)
-
-        actions_holder = QtWidgets.QWidget()
-        actions_holder.setLayout(self.queue_actions)
-        self.queue_actions_holder = actions_holder
-        actions_holder.setVisible(False)
-        card.body.addWidget(actions_holder)
-
+        self._add_btn = IconButton("Add files", "plus")
+        self._add_btn.clicked.connect(self._choose_sources)
+        self._remove_btn = QtWidgets.QPushButton("Remove selected")
+        self._remove_btn.clicked.connect(self._remove_selected)
+        self._clear_btn = QtWidgets.QPushButton("Clear")
+        self._clear_btn.clicked.connect(self._clear_sources)
+        self.queue_actions = boxed(
+            row_of(self.queue_count, self._add_btn, self._remove_btn, self._clear_btn, stretch=0)
+        )
+        self.queue_actions.setVisible(False)
+        card.body.addWidget(self.queue_actions)
         self.content.addWidget(card)
 
     def _build_options_card(self) -> None:
         card = Card("Transcription options", "", icon_name="sliders")
+        form = form_layout()
 
-        form = QtWidgets.QFormLayout()
-        form.setSpacing(11)
-        form.setLabelAlignment(QtCore.Qt.AlignLeft)
-        form.setFieldGrowthPolicy(QtWidgets.QFormLayout.AllNonFixedFieldsGrow)
-
-        self.model_combo = QtWidgets.QComboBox()
-        self.model_combo.setMinimumWidth(280)
+        self.model_combo = ComboBox()
         self.model_combo.activated.connect(self._on_model_activated)
-        form.addRow("Model", self.model_combo)
+        self.model_combo.currentIndexChanged.connect(self._update_model_hint)
+        self.model_hint = label("", "Faint")
+        form.addRow("Model", with_hint(self.model_combo, self.model_hint))
 
-        self.format_combo = QtWidgets.QComboBox()
-        self.format_combo.addItems(["srt", "vtt", "ass"])
+        self.format_combo = ComboBox()
+        for fmt in FORMATS:
+            self.format_combo.addItem(FORMAT_NAMES[fmt], fmt)
         form.addRow("Subtitle format", self.format_combo)
 
         self.romaji_check = QtWidgets.QCheckBox("Also export a romaji subtitle track")
         form.addRow("Romaji", self.romaji_check)
 
-        workdir_row = QtWidgets.QHBoxLayout()
-        workdir_row.setSpacing(8)
         self.workdir_edit = QtWidgets.QLineEdit()
         self.workdir_edit.setPlaceholderText("Automatic: a _jobs folder next to each input file")
-        self.workdir_edit.textEdited.connect(self._mark_workdir_manual)
+        self.workdir_edit.setAccessibleName("Output folder")
         workdir_btn = QtWidgets.QPushButton("Browse")
         workdir_btn.clicked.connect(self._choose_workdir)
-        workdir_row.addWidget(self.workdir_edit, 1)
-        workdir_row.addWidget(workdir_btn, 0)
-        form.addRow("Output folder", workdir_row)
+        form.addRow("Output folder", row_of(self.workdir_edit, workdir_btn, stretch=0))
+
+        self.beside_check = QtWidgets.QCheckBox("Also put a copy next to the video, named so players find it")
+        form.addRow("", self.beside_check)
 
         card.body.addLayout(form)
         card.body.addWidget(hline())
-
-        advanced = Collapsible("Advanced settings")
-
-        adv_form = QtWidgets.QFormLayout()
-        adv_form.setSpacing(10)
-        adv_form.setFieldGrowthPolicy(QtWidgets.QFormLayout.AllNonFixedFieldsGrow)
-
-        self.device_combo = QtWidgets.QComboBox()
-        self.device_combo.addItem("Automatic (GPU when available)", "auto")
-        self.device_combo.addItem("GPU (CUDA)", "cuda")
-        self.device_combo.addItem("CPU", "cpu")
-        adv_form.addRow("Processing device", self.device_combo)
-
-        self.beam_spin = QtWidgets.QSpinBox()
-        self.beam_spin.setRange(1, 20)
-        adv_form.addRow("Beam size", self.beam_spin)
-
-        self.vad_check = QtWidgets.QCheckBox("Skip silence before transcribing")
-        adv_form.addRow("Voice detection", self.vad_check)
-
-        self.mono_check = QtWidgets.QCheckBox("Downmix audio to mono during ingest")
-        adv_form.addRow("Audio", self.mono_check)
-
-        self.word_ts_check = QtWidgets.QCheckBox("Collect word-level timestamps")
-        adv_form.addRow("Timing", self.word_ts_check)
-
-        self.threads_spin = QtWidgets.QSpinBox()
-        self.threads_spin.setRange(0, 64)
-        self.threads_spin.setSpecialValueText("Automatic")
-        adv_form.addRow("CPU threads", self.threads_spin)
-
-        self.compute_combo = QtWidgets.QComboBox()
-        self.compute_combo.addItems(["default", "float16", "int8", "int8_float16"])
-        adv_form.addRow("Compute type", self.compute_combo)
-
-        self.extra_args_edit = QtWidgets.QPlainTextEdit()
-        self.extra_args_edit.setPlaceholderText("condition_on_previous_text=false")
-        self.extra_args_edit.setMaximumHeight(70)
-        adv_form.addRow("Extra ASR args", self.extra_args_edit)
-
-        advanced.body.addLayout(adv_form)
-        card.body.addWidget(advanced)
-
+        card.body.addWidget(self._advanced_section())
         self.content.addWidget(card)
 
+    def _advanced_section(self) -> Collapsible:
+        section = Collapsible("Advanced settings")
+        form = form_layout()
+
+        self.device_combo = ComboBox()
+        self.device_combo.addItem("Automatic (graphics card when it helps)", "auto")
+        self.device_combo.addItem("Graphics card", "gpu")
+        self.device_combo.addItem("Processor only", "cpu")
+        form.addRow("Run on", self.device_combo)
+
+        self.track_spin = SpinBox()
+        self.track_spin.setRange(0, 32)
+        self.track_spin.setSpecialValueText("Automatic (the Japanese one)")
+        form.addRow("Audio track", self.track_spin)
+
+        self.again_check = QtWidgets.QCheckBox("Listen again even when a transcript of the file is saved")
+        form.addRow("Saved transcripts", self.again_check)
+
+        self.vad_check = QtWidgets.QCheckBox("Skip long stretches without speech")
+        form.addRow("Silence", self.vad_check)
+
+        self.level_check = QtWidgets.QCheckBox("Lift quiet voices before listening")
+        form.addRow("Volume", self.level_check)
+
+        self.line_spin = SpinBox()
+        self.line_spin.setRange(8, 40)
+        self.line_spin.setSuffix(" characters")
+        self.line_spin.setToolTip("Widest Japanese line. Television uses 13 to 16; 20 suits a computer screen.")
+        form.addRow("Line length", self.line_spin)
+
+        self.beam_spin = SpinBox()
+        self.beam_spin.setRange(1, 20)
+        self.beam_spin.setToolTip("How many alternatives are weighed. Above 5 costs time and rarely changes the text.")
+        form.addRow("Beam size", self.beam_spin)
+
+        self.threads_spin = SpinBox()
+        self.threads_spin.setRange(0, 128)
+        self.threads_spin.setSpecialValueText("Automatic")
+        form.addRow("Processor threads", self.threads_spin)
+
+        self.extra_args_edit = QtWidgets.QPlainTextEdit()
+        self.extra_args_edit.setPlaceholderText("repetition_penalty=1.1")
+        self.extra_args_edit.setMaximumHeight(64)
+        self.extra_args_edit.setToolTip("Options passed on to faster-whisper as key=value. Ignored by other engines.")
+        form.addRow("faster-whisper options", self.extra_args_edit)
+
+        section.body.addLayout(form)
+        return section
+
     def _build_translation_card(self) -> None:
-        from ...translation import LANGUAGES, available_engines
+        from ...translation import LANGUAGES
 
         card = Card(
             "Translate the subtitles",
             "Optional. Produces a subtitle file per language on top of the Japanese one.",
             icon_name="external",
         )
-
         self.translate_check = QtWidgets.QCheckBox("Translate after transcribing")
         self.translate_check.toggled.connect(self._on_translate_toggled)
         card.body.addWidget(self.translate_check)
@@ -233,567 +253,657 @@ class TranscribePage(ScrollPage):
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(11)
 
-        form = QtWidgets.QFormLayout()
-        form.setSpacing(11)
-        form.setFieldGrowthPolicy(QtWidgets.QFormLayout.AllNonFixedFieldsGrow)
-
-        self.engine_combo = QtWidgets.QComboBox()
-        for engine in available_engines(self.cfg):
-            suffix = "" if engine.ready else "  — not set up"
-            self.engine_combo.addItem(f"{engine.name}{suffix}", engine.key)
-        self.engine_combo.currentIndexChanged.connect(self._on_engine_changed)
-        form.addRow("Engine", self.engine_combo)
-
+        form = form_layout()
+        self.engine_combo = ComboBox()
+        self.engine_combo.currentIndexChanged.connect(self._update_engine_hint)
         self.engine_hint = label("", "Faint")
-        form.addRow("", self.engine_hint)
+        form.addRow("Translator", with_hint(self.engine_combo, self.engine_hint))
         body.addLayout(form)
 
-        body.addWidget(label("Target languages", "CardHint"))
-
+        body.addWidget(label("Languages", "CardHint"))
         self.language_list = QtWidgets.QListWidget()
-        self.language_list.setSelectionMode(QtWidgets.QAbstractItemView.NoSelection)
-        self.language_list.setMaximumHeight(170)
+        self.language_list.setAccessibleName("Languages to translate into")
+        self.language_list.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.NoSelection)
+        self.language_list.setFlow(QtWidgets.QListView.Flow.LeftToRight)
+        self.language_list.setWrapping(True)
+        self.language_list.setResizeMode(QtWidgets.QListView.ResizeMode.Adjust)
+        self.language_list.setGridSize(QtCore.QSize(192, 34))
+        self.language_list.setFixedHeight(216)
         for language in LANGUAGES:
             if language.code == "ja":
                 continue
             item = QtWidgets.QListWidgetItem(language.name)
-            item.setData(QtCore.Qt.UserRole, language.code)
-            item.setFlags(item.flags() | QtCore.Qt.ItemIsUserCheckable)
-            item.setCheckState(QtCore.Qt.Unchecked)
+            item.setData(_PATH, language.code)
+            item.setFlags(QtCore.Qt.ItemFlag.ItemIsEnabled | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(QtCore.Qt.CheckState.Unchecked)
             self.language_list.addItem(item)
         self.language_list.itemChanged.connect(lambda _item: self._update_language_summary())
         body.addWidget(self.language_list)
-
-        self.language_summary = label("No languages selected.", "Faint")
+        self.language_summary = label("", "Faint")
         body.addWidget(self.language_summary)
 
-        self.bilingual_check = QtWidgets.QCheckBox(
-            "Also write a bilingual track (translation above, Japanese below)"
-        )
+        self.bilingual_check = QtWidgets.QCheckBox("Also write a bilingual track (translation above, Japanese below)")
         body.addWidget(self.bilingual_check)
+
+        names = Collapsible("Names and context")
+        names.body.addWidget(
+            label("How names and terms are written, one per line. They are used for romaji as well.", "CardHint")
+        )
+        self.glossary_edit = QtWidgets.QPlainTextEdit()
+        self.glossary_edit.setPlaceholderText("西住みほ = Miho Nishizumi\n黒森峰 = Kuromorimine")
+        self.glossary_edit.setMaximumHeight(96)
+        self.glossary_edit.setAccessibleName("Names and terms")
+        names.body.addWidget(self.glossary_edit)
+        names.body.addWidget(label("What the video is about. AI translators use it to pick the right tone.", "CardHint"))
+        self.synopsis_edit = QtWidgets.QLineEdit()
+        self.synopsis_edit.setPlaceholderText("School comedy. Miho is shy and polite; her sister speaks bluntly.")
+        self.synopsis_edit.setAccessibleName("What the video is about")
+        names.body.addWidget(self.synopsis_edit)
+        body.addWidget(names)
 
         self.translate_body.setVisible(False)
         card.body.addWidget(self.translate_body)
         self.content.addWidget(card)
 
-    def _on_translate_toggled(self, checked: bool) -> None:
-        self.translate_body.setVisible(checked)
-        if checked:
-            self._on_engine_changed()
-
-    def _on_engine_changed(self) -> None:
-        from ...translation import available_engines
-
-        chosen = self.engine_combo.currentData()
-        for engine in available_engines(self.cfg):
-            if engine.key != chosen:
-                continue
-            if engine.ready:
-                self.engine_hint.setText(engine.description)
-            else:
-                self.engine_hint.setText(f"{engine.description}  ·  {engine.reason}")
-            return
-
-    def _update_language_summary(self) -> None:
-        chosen = self.selected_languages()
-        if not chosen:
-            self.language_summary.setText("No languages selected.")
-            return
-        self.language_summary.setText(f"{len(chosen)} selected: {', '.join(chosen)}")
-
-    def selected_languages(self) -> list[str]:
-        codes: list[str] = []
-        for index in range(self.language_list.count()):
-            item = self.language_list.item(index)
-            if item.checkState() == QtCore.Qt.Checked:
-                codes.append(str(item.data(QtCore.Qt.UserRole)))
-        return codes
-
     def _build_run_row(self) -> None:
-        row = QtWidgets.QHBoxLayout()
-        row.setSpacing(10)
-
         self.run_btn = IconButton("Start transcription", "play", primary=True)
         self.run_btn.setMinimumHeight(38)
-        self.run_btn.clicked.connect(self._start)
-
+        self.run_btn.clicked.connect(self.start)
         self.cancel_btn = IconButton("Cancel", "stop")
         self.cancel_btn.setMinimumHeight(38)
         self.cancel_btn.setEnabled(False)
-        self.cancel_btn.clicked.connect(self._cancel)
-
-        row.addWidget(self.run_btn, 0)
-        row.addWidget(self.cancel_btn, 0)
-        row.addStretch(1)
-
-        holder = QtWidgets.QWidget()
-        holder.setLayout(row)
-        self.content.addWidget(holder)
+        self.cancel_btn.clicked.connect(self.cancel)
+        self.content.addWidget(boxed(row_of(self.run_btn, self.cancel_btn)))
 
     def _build_progress_card(self) -> None:
         self.progress_card = Card("Progress", "", icon_name="waveform")
-
         body = QtWidgets.QHBoxLayout()
         body.setSpacing(22)
-
         self.timeline = StageTimeline(STAGES)
-        body.addWidget(self.timeline, 0, QtCore.Qt.AlignTop)
+        body.addWidget(self.timeline, 0, QtCore.Qt.AlignmentFlag.AlignTop)
 
         right = QtWidgets.QVBoxLayout()
         right.setSpacing(8)
-
+        self.job_label = label("", "Faint")
+        right.addWidget(self.job_label)
         self.stage_label = label("Idle", "CardTitle")
         right.addWidget(self.stage_label)
-
         self.progress_bar = QtWidgets.QProgressBar()
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setTextVisible(False)
         right.addWidget(self.progress_bar)
-
         self.detail_label = label("", "Faint")
         right.addWidget(self.detail_label)
-
-        self.job_label = label("", "Faint")
-        right.addWidget(self.job_label)
         right.addStretch(1)
-
         body.addLayout(right, 1)
         self.progress_card.body.addLayout(body)
 
         log_section = Collapsible("Show log")
-        self.log_view = QtWidgets.QTextEdit()
+        self.log_view = QtWidgets.QPlainTextEdit()
         self.log_view.setObjectName("LogView")
         self.log_view.setReadOnly(True)
+        self.log_view.setMaximumBlockCount(4000)
         log_section.body.addWidget(self.log_view)
         self.progress_card.body.addWidget(log_section)
-
         self.progress_card.setVisible(False)
         self.content.addWidget(self.progress_card)
 
     def _build_results_card(self) -> None:
-        self.results_card = Card("Finished files", "", icon_name="check")
+        self.results_card = Card("Finished files", "Double-click a file to open its folder.", icon_name="check")
+        self.problem_banner = Banner("", "warning")
+        self.results_card.body.addWidget(self.problem_banner)
 
         self.results_list = QtWidgets.QListWidget()
-        self.results_list.itemDoubleClicked.connect(
-            lambda item: reveal(item.data(QtCore.Qt.UserRole) or item.text())
-        )
+        self.results_list.setAccessibleName("Finished files")
+        self.results_list.itemDoubleClicked.connect(lambda item: reveal(item.data(_PATH)))
         self.results_card.body.addWidget(self.results_list)
 
-        row = QtWidgets.QHBoxLayout()
         open_btn = IconButton("Open output folder", "folder")
         open_btn.clicked.connect(self._open_results_folder)
-        send_btn = QtWidgets.QPushButton("Send to Finalize")
-        send_btn.clicked.connect(lambda: self.navigate.emit("finalize"))
-        row.addWidget(open_btn, 0)
-        row.addWidget(send_btn, 0)
-        row.addStretch(1)
-        self.results_card.body.addLayout(row)
+        self.finalize_btn = IconButton("Put into the video", "film")
+        self.finalize_btn.clicked.connect(self._send_to_finalize)
+        self.results_card.body.addLayout(row_of(open_btn, self.finalize_btn))
+
+        self.notes_section = Collapsible("Lines worth checking")
+        self.notes_section.body.addWidget(
+            label("Hard to hear, not translated, or heard where no voice was detected.", "CardHint")
+        )
+        self.notes_list = QtWidgets.QListWidget()
+        self.notes_list.setAccessibleName("Lines worth checking")
+        self.notes_list.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.notes_section.body.addWidget(self.notes_list)
+        copy_btn = QtWidgets.QPushButton("Copy the list")
+        copy_btn.clicked.connect(self._copy_notes)
+        self.notes_section.body.addLayout(row_of(copy_btn))
+        self.results_card.body.addWidget(self.notes_section)
 
         self.results_card.setVisible(False)
         self.content.addWidget(self.results_card)
 
-    # -- component awareness ----------------------------------------------
+    # -- components -------------------------------------------------------
 
     def refresh_components(self) -> None:
-        """Re-read what is installed and update the model list and banner."""
+        """Re-read what is installed: models, translators and what is missing."""
 
         manager.refresh()
-        previous = self.model_combo.currentData()
-
-        self.model_combo.blockSignals(True)
-        self.model_combo.clear()
-        installed = manager.installed_models()
-        for item in installed:
-            status = manager.status(item.key)
-            size = store.human_size(status.size) if status else ""
-            suffix = f" · {item.quality} · {item.speed}" if item.quality else ""
-            self.model_combo.addItem(f"{item.name}{suffix} · {size}", item.model_alias)
-        if installed:
-            self.model_combo.insertSeparator(self.model_combo.count())
-            self.model_combo.addItem("Download another model...", DOWNLOAD_MORE)
-        else:
-            self.model_combo.addItem("No model installed yet", None)
-        self.model_combo.blockSignals(False)
-
-        if previous and previous != DOWNLOAD_MORE:
-            index = self.model_combo.findData(previous)
-            if index >= 0:
-                self.model_combo.setCurrentIndex(index)
-        elif installed:
-            preferred = self.model_combo.findData(manager.default_model())
-            self.model_combo.setCurrentIndex(max(preferred, 0))
-
-        self.model_combo.setEnabled(bool(installed))
+        before, self._usable = self._usable, {item.model_alias for item in manager.usable_models()}
+        wanted = self.model_combo.currentData() or self.cfg.defaults.model_size
+        if catalog.preferred_engine() == catalog.GGML and not str(wanted).startswith("ggml:") and not own_path(wanted):
+            # What was installed a moment ago because the app suggested it is
+            # meant to be used: the same model for the card, or the usual one.
+            suggested = catalog.component(catalog.recommended_model_key())
+            for alias in (f"ggml:{wanted}", suggested.model_alias if suggested else ""):
+                if alias in self._usable - before:
+                    wanted = alias
+                    self._keep_model(alias)
+                    break
+        self._fill_models(wanted)
+        self._fill_engines()
         self._update_readiness()
+
+    def _keep_model(self, name: str) -> None:
+        self.cfg = load_app_state()
+        self.cfg.defaults.model_size = name
+        persist_app_state(self.cfg)
+
+    def _fill_models(self, wanted: str) -> None:
+        combo = self.model_combo
+        combo.blockSignals(True)
+        combo.clear()
+        usable = manager.usable_models()
+        for item in usable:
+            combo.addItem(f"{item.name}   ·   {item.engine_label}", item.model_alias)
+        own = manager.speech_model(wanted) if wanted not in (DOWNLOAD_MORE, USE_OWN) else None
+        if own and own.name == own_path(wanted):
+            combo.addItem(f"{Path(wanted).name}   ·   from this computer", wanted)
+        found = combo.count() > 0
+        if found:
+            combo.insertSeparator(combo.count())
+        else:
+            combo.addItem("No model installed yet", None)
+        combo.addItem("Use a model from this computer...", USE_OWN)
+        combo.addItem("Download another model...", DOWNLOAD_MORE)
+        if found and not combo.select(own.name if own else ""):
+            combo.select(manager.default_model())
+        self._last_model = combo.currentIndex()
+        combo.blockSignals(False)
+        self._update_model_hint()
+
+    def _update_model_hint(self) -> None:
+        name = self.model_combo.currentData()
+        item = next((item for item in manager.usable_models() if item.model_alias == name), None)
+        text = " ".join(filter(None, (item.summary, item.notes))) if item else ""
+        saved = self.cfg.defaults.model_size
+        if name and saved != name and own_path(saved) and not manager.speech_model(saved):
+            text = f"{saved} is not there any more, so this one is used instead."
+        self.model_hint.setText(text)
+        self.model_hint.setVisible(bool(text))
+
+    def _on_model_activated(self, index: int) -> None:
+        chosen = self.model_combo.itemData(index)
+        if chosen not in (DOWNLOAD_MORE, USE_OWN):
+            self._last_model = index
+            self._update_model_hint()
+            self._update_readiness()
+            return
+        # Neither entry is a model, so the box goes back to the one it had.
+        self.model_combo.setCurrentIndex(self._last_model)
+        if chosen == DOWNLOAD_MORE:
+            self.navigate.emit("components")
+        else:
+            self._choose_own_model()
+
+    def _choose_own_model(self) -> None:
+        kind = ask(
+            self,
+            "Use your own model",
+            "What did you download?\n\nA folder with model.bin and config.json runs on faster-whisper. "
+            "A single ggml .bin file runs on the graphics card engine.",
+            [("folder", "A folder"), ("file", "A .bin file")],
+        )
+        path = ""
+        if kind == "folder":
+            path = QtWidgets.QFileDialog.getExistingDirectory(self, "Choose the model folder")
+        elif kind == "file":
+            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Choose the model file", "", "ggml models (*.bin)")
+        if not path:
+            return
+        found = manager.speech_model(path)
+        if found is None:
+            QtWidgets.QMessageBox.warning(
+                self, "Not a model this app can run", f"{path}\n\nIt is neither a CTranslate2 folder nor a ggml file."
+            )
+            return
+        if found.engine == catalog.GGML and manager.whisper_tools() is None:
+            QtWidgets.QMessageBox.information(
+                self, "One more thing to install", "This model needs the graphics card engine from the Components page."
+            )
+        self._keep_model(path)
+        self._fill_models(path)
+        self._update_readiness()
+        self.model_chosen.emit()
+
+    def _fill_engines(self) -> None:
+        from ...translation import available_engines
+
+        wanted = self.engine_combo.currentData() or self.cfg.translation.provider
+        self._engines = {engine.key: engine for engine in available_engines(self.cfg)}
+        self.engine_combo.blockSignals(True)
+        self.engine_combo.clear()
+        for engine in self._engines.values():
+            self.engine_combo.addItem(engine.name if engine.ready else f"{engine.name}  (not set up)", engine.key)
+        self.engine_combo.select(wanted)
+        self.engine_combo.blockSignals(False)
+        self._update_engine_hint()
+
+    def _update_engine_hint(self) -> None:
+        engine = self._engines.get(self.engine_combo.currentData())
+        if engine:
+            self.engine_hint.setText(engine.description if engine.ready else f"{engine.reason} {engine.description}")
 
     def _update_readiness(self) -> None:
         missing = manager.missing_required()
-        if not missing:
-            self.readiness.setVisible(False)
-            self.run_btn.setEnabled(self._worker is None)
-            return
+        self.readiness.setVisible(bool(missing))
+        if missing:
+            names = ", ".join(item.name for item in missing)
+            self.readiness.set_message(
+                store.unreachable()
+                or f"Before the first run you need: {names}. The app downloads and installs it for you."
+            )
+        self.run_btn.setEnabled(not missing and not self.is_running)
 
-        self.readiness.setVisible(True)
-        names = ", ".join(item.name for item in missing)
-        self.readiness.set_message(
-            f"Before the first run you need: {names}. The app downloads and installs it for you.",
-            "warning",
-            "Open Components",
-        )
-        self.run_btn.setEnabled(False)
+        gpu = hardware.best_gpu()
+        engine = catalog.engine_component()
+        useful = bool(gpu and engine and not missing and not manager.is_installed(engine.key))
+        self.engine_tip.setVisible(useful and not self.cfg.app.hide_engine_tip)
+        if useful and gpu:
+            self.engine_tip.set_message(
+                f"Your {gpu.name} can do the listening several times faster than the processor. "
+                "Install the graphics card engine and the Turbo model made for it."
+            )
 
-    def _on_model_activated(self, index: int) -> None:
-        if self.model_combo.itemData(index) == DOWNLOAD_MORE:
-            # Restore the previous pick so the combo never sits on the shortcut.
-            for candidate in range(self.model_combo.count()):
-                if self.model_combo.itemData(candidate) not in (DOWNLOAD_MORE, None):
-                    self.model_combo.setCurrentIndex(candidate)
-                    break
-            self.navigate.emit("components")
+    def _dismiss_engine_tip(self) -> None:
+        self.cfg = load_app_state()
+        self.cfg.app.hide_engine_tip = True
+        persist_app_state(self.cfg)
+        self.engine_tip.setVisible(False)
 
-    # -- config -----------------------------------------------------------
+    # -- settings ---------------------------------------------------------
+
+    def _shared(self) -> list[tuple[Callable[[AppConfig], object], Callable]]:
+        """Choices that are on the Settings page as well: how to read each, and how to show it here."""
+
+        def show_extra(extra: dict | None) -> None:
+            self.extra_args_edit.setPlainText("\n".join(f"{key}={value}" for key, value in (extra or {}).items()))
+
+        return [
+            (lambda cfg: cfg.defaults.subtitle_format, self.format_combo.select),
+            (lambda cfg: "auto" if cfg.app.prefer_gpu else "cpu", self.device_combo.select),
+            (lambda cfg: cfg.defaults.vad, self.vad_check.setChecked),
+            (lambda cfg: cfg.defaults.level_audio, self.level_check.setChecked),
+            (lambda cfg: cfg.defaults.line_length, self.line_spin.setValue),
+            (lambda cfg: cfg.defaults.beam_size, self.beam_spin.setValue),
+            (lambda cfg: cfg.defaults.threads or 0, self.threads_spin.setValue),
+            (lambda cfg: cfg.defaults.extra_asr_args, show_extra),
+        ]
+
+    def settings_changed(self) -> None:
+        """Take over what was changed in Settings, and leave everything else on this page as it is."""
+
+        before, self.cfg = self.cfg, load_app_state()
+        for read, show in self._shared():
+            if read(before) != read(self.cfg):
+                show(read(self.cfg))
 
     def reload_config(self) -> None:
-        """Re-read config.toml after the Settings page saves."""
+        """Show what the settings say."""
 
-        self._sync_from_config()
-
-    def _sync_from_config(self) -> None:
         self.cfg = load_app_state()
-        defaults = self.cfg.defaults
+        defaults, translation = self.cfg.defaults, self.cfg.translation
+        self._usable = {item.model_alias for item in manager.usable_models()}
+        self._fill_models(defaults.model_size)
+        self.romaji_check.setChecked(defaults.romaji)
+        self.beside_check.setChecked(self.cfg.app.copy_next_to_video)
+        for read, show in self._shared():
+            show(read(self.cfg))
 
-        index = self.format_combo.findText(defaults.subtitle_format)
-        if index >= 0:
-            self.format_combo.setCurrentIndex(index)
-        self.beam_spin.setValue(defaults.beam_size)
-        self.vad_check.setChecked(defaults.vad)
-        self.mono_check.setChecked(defaults.mono)
-        self.word_ts_check.setChecked(defaults.word_timestamps)
-        self.threads_spin.setValue(defaults.threads or 0)
-        compute_index = self.compute_combo.findText(defaults.compute_type or "default")
-        if compute_index >= 0:
-            self.compute_combo.setCurrentIndex(compute_index)
-        self.extra_args_edit.setPlainText(
-            "\n".join(f"{key}={value}" for key, value in (defaults.extra_asr_args or {}).items())
-        )
-        self.device_combo.setCurrentIndex(0 if self.cfg.app.prefer_gpu else 2)
-
-        model_index = self.model_combo.findData(defaults.model_size)
-        if model_index >= 0:
-            self.model_combo.setCurrentIndex(model_index)
-
-        translation = self.cfg.translation
+        self._fill_engines()
+        self.engine_combo.select(translation.provider)
         self.translate_check.setChecked(translation.enabled)
         self.bilingual_check.setChecked(translation.bilingual)
-        engine_index = self.engine_combo.findData(translation.provider)
-        if engine_index >= 0:
-            self.engine_combo.setCurrentIndex(engine_index)
-        wanted = {code.lower() for code in (translation.target_languages or [])}
-        for index in range(self.language_list.count()):
-            item = self.language_list.item(index)
-            checked = str(item.data(QtCore.Qt.UserRole)).lower() in wanted
-            item.setCheckState(QtCore.Qt.Checked if checked else QtCore.Qt.Unchecked)
+        self.glossary_edit.setPlainText(translation.glossary)
+        self.synopsis_edit.setText(translation.synopsis)
+        wanted = {code.lower() for code in translation.target_languages}
+        states = (QtCore.Qt.CheckState.Unchecked, QtCore.Qt.CheckState.Checked)
+        for item in self._language_items():
+            item.setCheckState(states[str(item.data(_PATH)).lower() in wanted])
         self._update_language_summary()
-        self._on_engine_changed()
 
-    def remember_model_choice(self) -> None:
-        """Persist the choices worth having again next launch."""
+    def _remember(self) -> None:
+        """Keep the choices worth having again next time."""
 
-        alias = self.model_combo.currentData()
-        translation = self.cfg.translation
-        dirty = False
+        cfg = load_app_state()
+        cfg.defaults.model_size = self.model_combo.currentData() or cfg.defaults.model_size
+        cfg.defaults.subtitle_format = self.format_combo.currentData()
+        cfg.defaults.romaji = self.romaji_check.isChecked()
+        cfg.app.copy_next_to_video = self.beside_check.isChecked()
+        cfg.translation.enabled = self.translate_check.isChecked()
+        cfg.translation.provider = self.engine_combo.currentData() or cfg.translation.provider
+        cfg.translation.bilingual = self.bilingual_check.isChecked()
+        cfg.translation.target_languages = self.selected_languages()
+        cfg.translation.glossary = self.glossary_edit.toPlainText().strip()
+        cfg.translation.synopsis = self.synopsis_edit.text().strip()
+        if cfg != load_app_state():
+            persist_app_state(cfg)
+        self.cfg = cfg
 
-        if alias and alias != DOWNLOAD_MORE and self.cfg.defaults.model_size != alias:
-            self.cfg.defaults.model_size = alias
-            dirty = True
+    def _on_translate_toggled(self, checked: bool) -> None:
+        self.translate_body.setVisible(checked)
 
-        engine = self.engine_combo.currentData() or "offline"
-        languages = self.selected_languages()
-        enabled = self.translate_check.isChecked()
-        bilingual = self.bilingual_check.isChecked()
+    def _language_items(self) -> list[QtWidgets.QListWidgetItem]:
+        return [self.language_list.item(index) for index in range(self.language_list.count())]
 
-        if (
-            translation.enabled != enabled
-            or translation.provider != engine
-            or translation.bilingual != bilingual
-            or list(translation.target_languages or []) != languages
-        ):
-            translation.enabled = enabled
-            translation.provider = engine
-            translation.bilingual = bilingual
-            translation.target_languages = languages
-            dirty = True
+    def selected_languages(self) -> list[str]:
+        checked = QtCore.Qt.CheckState.Checked
+        return [str(item.data(_PATH)) for item in self._language_items() if item.checkState() == checked]
 
-        if dirty:
-            persist_app_state(self.cfg)
+    def _update_language_summary(self) -> None:
+        chosen = self.selected_languages()
+        self.language_summary.setText(f"Selected: {', '.join(chosen)}" if chosen else "No language selected yet.")
 
     # -- queue ------------------------------------------------------------
 
     def _choose_sources(self) -> None:
-        self._add_sources(browse_files(self))
+        if not self.is_running:
+            self._add_sources(browse_files(self))
 
     def _add_sources(self, paths: list[str]) -> None:
-        added = False
+        if self.is_running:
+            return
+        refused = []
         for path in paths:
-            if path and self.queue.add_path(str(path)):
-                added = True
-        if added and self._workdir_auto:
-            self._update_auto_workdir()
-        self._sync_queue_visibility()
+            if audio.is_supported(Path(path)):
+                self.queue.add_path(str(path))
+            else:
+                refused.append(Path(path).name)
+        self._sync_queue()
+        if refused:
+            QtWidgets.QMessageBox.information(
+                self,
+                "Some files were left out",
+                "These are not audio or video this app reads:\n\n" + "\n".join(refused[:12]),
+            )
 
     def _remove_selected(self) -> None:
-        for item in self.queue.selectedItems():
-            self.queue.takeItem(self.queue.row(item))
-        if self._workdir_auto:
-            self._update_auto_workdir()
-        self._sync_queue_visibility()
+        self.queue.remove_selected()
+        self._sync_queue()
 
     def _clear_sources(self) -> None:
         self.queue.clear()
-        if self._workdir_auto:
-            self.workdir_edit.clear()
-        self._sync_queue_visibility()
+        self._sync_queue()
 
-    def _sync_queue_visibility(self) -> None:
+    def _sync_queue(self) -> None:
         count = self.queue.count()
         self.queue.setVisible(bool(count))
-        self.queue_actions_holder.setVisible(bool(count))
+        self.queue_actions.setVisible(bool(count))
         self.dropzone.setVisible(not count)
-        self.queue_count.setText(f"{count} file(s) queued" if count else "")
-
-    def _update_auto_workdir(self) -> None:
-        sources = self.queue.paths()
-        if not sources:
-            self.workdir_edit.clear()
-        elif len(sources) == 1:
-            self.workdir_edit.setText(str(default_workdir_for_input(sources[0])))
-        else:
-            self.workdir_edit.setText(str(sources[0].parent / "_jobs"))
-
-    def _mark_workdir_manual(self) -> None:
-        self._workdir_auto = False
+        self.queue_count.setText(f"{count} file{'s' if count != 1 else ''} in the queue")
+        for button in (self._add_btn, self._remove_btn, self._clear_btn):
+            button.setEnabled(not self.is_running)
 
     def _choose_workdir(self) -> None:
-        path = QtWidgets.QFileDialog.getExistingDirectory(self, "Choose an output folder")
+        path = QtWidgets.QFileDialog.getExistingDirectory(self, "Choose an output folder", self.workdir_edit.text())
         if path:
-            self._workdir_auto = False
             self.workdir_edit.setText(path)
 
     # -- run --------------------------------------------------------------
 
     def _build_job(self, source: Path, workdir: Path) -> PipelineJob:
-        job = PipelineJob()
-        job.source = source
-        job.workdir = workdir
         defaults = self.cfg.defaults
+        return PipelineJob(
+            source=source,
+            workdir=workdir,
+            fmt=self.format_combo.currentData(),
+            generate_romaji=self.romaji_check.isChecked(),
+            model_size=self.model_combo.currentData() or "",
+            device=self.device_combo.currentData(),
+            beam_size=self.beam_spin.value(),
+            vad=self.vad_check.isChecked(),
+            level_audio=self.level_check.isChecked(),
+            audio_track=self.track_spin.value() - 1 if self.track_spin.value() else None,
+            line_length=self.line_spin.value(),
+            max_lines=defaults.max_lines,
+            best_of=defaults.best_of,
+            patience=defaults.patience,
+            length_penalty=defaults.length_penalty,
+            threads=self.threads_spin.value() or None,
+            compute_type=defaults.compute_type,
+            extra_asr_args=parse_extra_args(self.extra_args_edit.toPlainText()),
+            transcribe_again=self.again_check.isChecked(),
+            translate=self.translate_check.isChecked(),
+            translate_engine=self.engine_combo.currentData() or "local",
+            target_languages=self.selected_languages(),
+            bilingual=self.bilingual_check.isChecked(),
+            glossary=self.glossary_edit.toPlainText(),
+            synopsis=self.synopsis_edit.text(),
+            copy_next_to_video=self.beside_check.isChecked(),
+        )
 
-        alias = self.model_combo.currentData()
-        job.model_size = alias if alias and alias != DOWNLOAD_MORE else defaults.model_size
-        job.beam_size = self.beam_spin.value()
-        job.vad = self.vad_check.isChecked()
-        job.mono = self.mono_check.isChecked()
-        job.generate_romaji = self.romaji_check.isChecked()
-        job.fmt = self.format_combo.currentText()
-        job.device = self.device_combo.currentData() or "auto"
-        job.best_of = defaults.best_of
-        job.patience = defaults.patience
-        job.length_penalty = defaults.length_penalty
-        job.word_timestamps = self.word_ts_check.isChecked()
-        job.threads = self.threads_spin.value() or defaults.threads
+    def _folders(self, sources: list[Path]) -> list[Path]:
+        chosen = self.workdir_edit.text().strip()
+        if chosen and len(sources) == 1:
+            return [workdir_for(sources[0], Path(chosen))]
+        return plan_workdirs(sources, Path(chosen) if chosen else None)
 
-        compute_type = self.compute_combo.currentText()
-        job.compute_type = None if compute_type == "default" else compute_type
-
-        extra_args = dict(defaults.extra_asr_args or {})
-        extra_args.update(parse_extra_args(self.extra_args_edit.toPlainText()) or {})
-        extra_args["suppress_blank"] = defaults.suppress_blank
-        extra_args["suppress_tokens"] = defaults.suppress_tokens
-        job.extra_asr_args = extra_args
-
-        job.translate = self.translate_check.isChecked()
-        job.translate_engine = self.engine_combo.currentData() or "offline"
-        job.target_languages = self.selected_languages()
-        job.bilingual = self.bilingual_check.isChecked()
-        return job
-
-    def _resolve_workdir(self, source: Path, base: Path | None, multi: bool) -> Path:
-        if not base:
-            return default_workdir_for_input(source)
-        if not multi:
-            return base
-        return base / safe_path_component(source.stem)
-
-    def _start(self) -> None:
+    def start(self) -> None:
         sources = self.queue.paths()
         if not sources:
-            QtWidgets.QMessageBox.information(
-                self, "Nothing queued", "Add at least one audio or video file first."
-            )
+            QtWidgets.QMessageBox.information(self, "Nothing queued", "Add at least one audio or video file first.")
             return
-        if not manager.installed_models():
-            self.navigate.emit("components")
+        self._remember()  # first: the way to Settings and back must not lose what was typed here
+        if not self._translation_is_ready():
             return
 
-        self.cfg = load_app_state()
-        if not self._check_translation_ready():
-            return
-        self.remember_model_choice()
-
-        workdir_text = self.workdir_edit.text().strip()
-        base = Path(workdir_text) if workdir_text else None
-        multi = len(sources) > 1
-
-        self.pending_jobs = [
-            self._build_job(source, self._resolve_workdir(source, base, multi)) for source in sources
-        ]
-        self.completed_jobs = 0
-        self.total_jobs = len(self.pending_jobs)
-        self._results = []
-
+        folders = self._folders(sources)
+        self._pending = [self._build_job(source, folder) for source, folder in zip(sources, folders, strict=True)]
+        self._total = len(self._pending)
+        self.results = []
+        for source in sources:
+            self.queue.set_state(source, "waiting")
         self.log_view.clear()
         self.results_list.clear()
+        self.notes_list.clear()
         self.results_card.setVisible(False)
         self.progress_card.setVisible(True)
-        active = ["Ingest", "Transcribe"]
-        if self.romaji_check.isChecked():
-            active.append("Romanize")
-        if self.translate_check.isChecked() and self.selected_languages():
-            active.append("Translate")
-        active.append("Export")
-        self.timeline.set_active_stages(active)
+        self.timeline.set_active_stages(self._pending[0].stages)
+        self._start_next()
+
+    def _translation_is_ready(self) -> bool:
+        """Settle translation problems now rather than after an hour of listening."""
+
+        if not self.translate_check.isChecked():
+            return True
+        if not self.selected_languages():
+            QtWidgets.QMessageBox.information(
+                self, "Pick a language", "Translation is switched on, but no language is ticked."
+            )
+            return False
+        self._fill_engines()
+        engine = self._engines.get(self.engine_combo.currentData())
+        if engine is None or engine.ready:
+            return True
+        answer = ask(
+            self,
+            f"{engine.name} is not set up",
+            engine.reason,
+            [("setup", "Set it up"), ("skip", "Transcribe only")],
+            "setup",
+        )
+        if answer == "setup":
+            self.navigate.emit("components" if engine.key == "local" else "settings")
+        elif answer == "skip":
+            self.translate_check.setChecked(False)
+            return True
+        return False
+
+    def _start_next(self) -> None:
+        job = self._pending.pop(0)
+        worker = PipelineWorker(job)
+        self._worker = worker
+        self.run_btn.setEnabled(False)
+        self.cancel_btn.setEnabled(True)
+        self._sync_queue()
+
+        assert job.source is not None
+        self.queue.set_state(job.source, "active", "working")
+        number = self._total - len(self._pending)
+        self.job_label.setText(f"File {number} of {self._total}: {job.source.name}" if self._total > 1 else job.source.name)
+        self._log(f"--- {job.source.name} ---")
         self.timeline.reset()
         self.progress_bar.setValue(0)
         self.stage_label.setText("Preparing...")
         self.detail_label.setText("")
-        self.run_btn.setEnabled(False)
-        self.cancel_btn.setEnabled(True)
-        self._log(f"Queued {self.total_jobs} file(s).")
-        if multi and base:
-            self._log("Batch mode: each file gets its own subfolder inside the output folder.")
-        self._start_next()
 
-    def _check_translation_ready(self) -> bool:
-        """Block the run early rather than failing after transcription finishes."""
+        signals = worker.signals
+        signals.log.connect(self._log)
+        signals.progress.connect(self.progress_bar.setValue)
+        signals.stage.connect(self.stage_label.setText)
+        signals.detail.connect(self.detail_label.setText)
+        signals.stage_started.connect(self._on_stage_started)
+        signals.stage_done.connect(self._on_stage_done)
+        signals.done.connect(self._on_done)
+        signals.failed.connect(self._on_failed)
+        signals.cancelled.connect(self._on_cancelled)
+        worker.start()
 
-        if not self.translate_check.isChecked():
-            return True
+    def cancel(self) -> None:
+        self._pending = []
+        if self._worker:
+            self._worker.cancel()
+            self.cancel_btn.setEnabled(False)
+            self.stage_label.setText("Stopping...")
 
-        from ...translation import available_engines
-
-        if not self.selected_languages():
-            QtWidgets.QMessageBox.information(
-                self,
-                "Pick a language",
-                "Translation is switched on but no target language is ticked.",
-            )
-            return False
-
-        chosen = self.engine_combo.currentData()
-        for engine in available_engines(self.cfg):
-            if engine.key == chosen and not engine.ready:
-                answer = QtWidgets.QMessageBox.warning(
-                    self,
-                    f"{engine.name} is not ready",
-                    f"{engine.reason}\n\nTranscribe without translating?",
-                    QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.Cancel,
-                    QtWidgets.QMessageBox.Cancel,
-                )
-                if answer != QtWidgets.QMessageBox.Yes:
-                    return False
-                self.translate_check.setChecked(False)
-        return True
-
-    def _start_next(self) -> None:
-        if not self.pending_jobs:
-            return
-        job = self.pending_jobs.pop(0)
-        name = job.source.name if job.source else "Unknown"
-        self.job_label.setText(f"File {self.completed_jobs + 1} of {self.total_jobs}: {name}")
-        self._log(f"--- {name} ---")
-        if job.workdir:
-            self._log(f"Output: {job.workdir}")
-        self.timeline.reset()
-        self.progress_bar.setValue(0)
-
-        worker = PipelineWorker(job)
-        self._worker = worker
-        worker.signals.log.connect(self._log)
-        worker.signals.failed.connect(self._on_failed)
-        worker.signals.cancelled.connect(self._on_cancelled)
-        worker.signals.results.connect(self._on_results)
-        worker.signals.finished.connect(self._on_finished)
-        worker.signals.progress.connect(self.progress_bar.setValue)
-        worker.signals.stage.connect(self.stage_label.setText)
-        worker.signals.detail.connect(self.detail_label.setText)
-        worker.signals.stage_started.connect(self._on_stage_started)
-        worker.signals.stage_done.connect(lambda stage: self.timeline.set_state(stage, "done"))
-        QtCore.QThreadPool.globalInstance().start(worker)
-
+    @QtCore.Slot(str)
     def _on_stage_started(self, stage: str) -> None:
         self._current_stage = stage
         self.timeline.set_state(stage, "active")
 
-    def _cancel(self) -> None:
-        if self._worker:
-            self._worker.cancel()
-        self.pending_jobs = []
-        self._log("Cancelling...")
+    @QtCore.Slot(str)
+    def _on_stage_done(self, stage: str) -> None:
+        self.timeline.set_state(stage, "done")
 
+    @QtCore.Slot(str)
     def _log(self, line: str) -> None:
-        self.log_view.append(line)
+        self.log_view.appendPlainText(line)
 
-    @QtCore.Slot(list)
-    def _on_results(self, items: list) -> None:
-        for item in items:
-            path = Path(item)
-            self._results.append(path)
-            entry = QtWidgets.QListWidgetItem(path.name)
-            entry.setData(QtCore.Qt.UserRole, str(path))
-            entry.setToolTip(str(path))
-            entry.setIcon(icons.icon("check", 15, theme.active_palette().success))
-            self.results_list.addItem(entry)
-        self.results_card.setVisible(bool(self._results))
+    @QtCore.Slot(object)
+    def _on_done(self, result: JobResult) -> None:
+        self.results.append(result)
+        count = len(result.outputs)
+        note = f"{count} file{'s' if count != 1 else ''}"
+        if result.problems:
+            note += ", not everything worked"
+        self.queue.set_state(result.source, "warning" if result.problems else "done", note)
+        self._show_result(result)
+        self._after_file()
 
-    def _on_finished(self) -> None:
-        self.completed_jobs += 1
-        if self.pending_jobs:
+    @QtCore.Slot(str)
+    def _on_failed(self, message: str) -> None:
+        assert self._worker is not None and self._worker.job.source is not None
+        source = self._worker.job.source
+        self.results.append(JobResult(source, Path(self._worker.job.workdir or ""), problems=[message]))
+        self.queue.set_state(source, "failed", "failed")
+        self.timeline.set_state(self._current_stage, "failed")
+        self._log(f"Error: {message}")
+        self._after_file()
+
+    @QtCore.Slot()
+    def _on_cancelled(self) -> None:
+        if self._worker and self._worker.job.source:
+            self.queue.set_state(self._worker.job.source, "waiting", "stopped")
+        self._pending = []
+        self._log("Stopped.")
+        self._finish("Stopped")
+
+    def _after_file(self) -> None:
+        """One file is over; a failure does not stop the others."""
+
+        self._worker = None
+        if self._pending:
             self._start_next()
             return
+        failed = [item for item in self.results if not item.outputs]
+        if len(failed) == self._total:
+            self._finish("It did not work")
+        else:
+            self.progress_bar.setValue(100)
+            self._finish("All done" if not failed else f"{self._total - len(failed)} of {self._total} files are done")
+            if self.cfg.app.open_output_when_done:
+                self._open_results_folder()
+
+    def _finish(self, headline: str) -> None:
         self._worker = None
-        self.progress_bar.setValue(100)
-        self.stage_label.setText("All done")
-        self.detail_label.setText(f"{len(self._results)} file(s) written")
+        self.stage_label.setText(headline)
+        written = sum(len(item.outputs) for item in self.results)
+        self.detail_label.setText(f"{written} subtitle files written" if written else "")
         self.job_label.setText("")
-        self._log("Finished.")
-        self._reset_controls()
-        if self.cfg.app.open_output_when_done and self._results:
-            reveal(self._results[0])
-
-    def _on_failed(self, message: str) -> None:
-        self._worker = None
-        self.pending_jobs = []
-        self.stage_label.setText("Failed")
-        self.detail_label.setText(message)
-        if self._current_stage:
-            self.timeline.set_state(self._current_stage, "failed")
-        self._log(f"Error: {message}")
-        self._reset_controls()
-        QtWidgets.QMessageBox.critical(self, "Transcription failed", message)
-
-    def _on_cancelled(self) -> None:
-        self._worker = None
-        self.pending_jobs = []
-        self.stage_label.setText("Cancelled")
-        self.detail_label.setText("")
-        self._log("Cancelled.")
-        self._reset_controls()
-
-    def _reset_controls(self) -> None:
         self.cancel_btn.setEnabled(False)
+        self._sync_queue()
         self._update_readiness()
 
+        problems = []
+        for item in self.results:
+            prefix = f"{item.source.name}: " if self._total > 1 else ""
+            problems += [prefix + text for text in (*item.problems, *item.remarks)]
+        self.problem_banner.setVisible(bool(problems))
+        if problems:
+            shown = "\n".join(problems[:6]) + (f"\nand {len(problems) - 6} more" if len(problems) > 6 else "")
+            self.problem_banner.set_message(shown, "warning" if written else "danger")
+        self.results_list.setVisible(bool(written))
+        self.finalize_btn.setVisible(any(audio.is_video(item.source) and item.outputs for item in self.results))
+        self.notes_section.setVisible(self.notes_list.count() > 0)
+        self.notes_section.set_expanded(self.notes_list.count() <= 8)
+        self.results_card.setVisible(bool(self.results))
+
+    # -- results ----------------------------------------------------------
+
+    def _show_result(self, result: JobResult) -> None:
+        done = icons.icon("check", 15, theme.active_palette().success)
+        prefix = f"{result.source.stem}   ·   " if self._total > 1 else ""
+        for path in result.outputs:
+            entry = QtWidgets.QListWidgetItem(done, prefix + path.name)
+            entry.setData(_PATH, str(path))
+            entry.setData(_SOURCE, str(result.source))
+            entry.setToolTip(str(path))
+            self.results_list.addItem(entry)
+        for note in result.notes:
+            text = f"{format_clock(note.start)}   {note.ja_raw}   ({note.note})"
+            self.notes_list.addItem(prefix + text)
+
+    def _copy_notes(self) -> None:
+        lines = [self.notes_list.item(index).text() for index in range(self.notes_list.count())]
+        QtGui.QGuiApplication.clipboard().setText("\n".join(lines))
+
     def _open_results_folder(self) -> None:
-        if self._results:
-            reveal(self._results[0])
-        elif self.workdir_edit.text().strip():
-            reveal(Path(self.workdir_edit.text().strip()))
+        item = self.results_list.currentItem() or self.results_list.item(0)
+        if item:
+            reveal(item.data(_PATH))
+
+    def _send_to_finalize(self) -> None:
+        """Hand a video and its subtitles over, translations first."""
+
+        item = self.results_list.currentItem()
+        wanted = item.data(_SOURCE) if item else None
+        candidates = [r for r in self.results if r.outputs and audio.is_video(r.source)]
+        result = next((r for r in candidates if str(r.source) == wanted), candidates[0] if candidates else None)
+        if result is None:
+            return
+        tracks = [path for path in result.outputs if path.parent == result.workdir]
+        tracks.sort(key=lambda path: (path.stem in ("subs_ja", "subs_romaji"), "_bilingual" in path.stem))
+        self.finalize_requested.emit(str(result.source), [str(path) for path in tracks])
+
+
+def own_path(name: str) -> str:
+    """*name* when it is written like a path of the user's own, else an empty string."""
+
+    return name if any(mark in name for mark in ("/", "\\")) or name[1:2] == ":" else ""

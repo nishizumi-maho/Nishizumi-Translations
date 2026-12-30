@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag to build and publish (for example v2.3.0). Created when it does not exist yet."
+        description: "Tag to build and publish (for example v3.0.0). Created when it does not exist yet."
         required: true
         type: string
       source:
@@ -17,14 +17,26 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+
+env:
+  # The bundle takes its interpreter along, so it is the one from python.org.
+  UV_PYTHON_PREFERENCE: only-system
 
 jobs:
   windows-installer:
     name: Build Windows installer
     runs-on: windows-latest
+    permissions:
+      contents: write # the tag and the release
+      id-token: write # the three below sign where the installer was built
+      attestations: write
+      artifact-metadata: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # A tag push builds that tag; a manual run starts from the branch, so
           # the tag can be cut here when it does not exist yet.
@@ -34,79 +46,69 @@ jobs:
       - name: Resolve the ref
         id: ref
         shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          EVENT: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          TAG="${{ inputs.tag || github.ref_name }}"
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::'$TAG' is not a version tag such as v3.0.0."
+            exit 1
+          fi
           EXISTS=true
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+          if [ "$EVENT" = "workflow_dispatch" ]; then
             if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
               echo "$TAG already exists; building the tagged commit."
               git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
               git checkout --detach "refs/tags/$TAG"
             else
-              echo "$TAG does not exist yet; it will be cut from $(git rev-parse --short HEAD) after the version check."
+              echo "$TAG does not exist yet; it will be cut from $(git rev-parse --short HEAD) after the build."
               EXISTS=false
             fi
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
           echo "exists=$EXISTS" >> "$GITHUB_OUTPUT"
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12"
+          python-version: "3.14"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
 
-      - name: Resolve version
-        id: version
+      - name: Compare with the package version
         shell: bash
+        env:
+          VERSION: ${{ steps.ref.outputs.version }}
         run: |
-          TAG="${{ steps.ref.outputs.tag }}"
-          VERSION="${TAG#v}"
-          PKG=$(python -c "import re,pathlib;print(re.search(r'__version__ = \"([^\"]+)\"', pathlib.Path('src/jp2subs/__init__.py').read_text()).group(1))")
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "Tag version: $VERSION / package version: $PKG"
+          set -euo pipefail
+          PKG="$(python -c 'import pathlib,re;print(re.search(r"__version__ = \"([^\"]+)\"", pathlib.Path("src/jp2subs/__init__.py").read_text()).group(1))')"
           if [ "$VERSION" != "$PKG" ]; then
-            echo "::error::Tag $TAG does not match jp2subs.__version__ ($PKG). Bump the package version first."
+            echo "::error::Tag v$VERSION does not match jp2subs.__version__ ($PKG). Bump the package version first."
             exit 1
           fi
 
-      # Only once the tree is known to carry the matching version, so a failed
-      # check never leaves a tag behind.
-      - name: Create the tag
-        if: steps.ref.outputs.exists != 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "${{ steps.ref.outputs.tag }}" -m "Nishizumi Translations ${{ steps.version.outputs.version }}"
-          git push origin "refs/tags/${{ steps.ref.outputs.tag }}"
+      - name: Install
+        run: uv sync --locked --all-extras --group build
 
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install pyinstaller
-          pip install -e ".[gui,asr]"
+      - name: Test
+        env:
+          QT_QPA_PLATFORM: offscreen
+          PYTHONUTF8: "1"
+        run: uv run --no-sync pytest
 
-      - name: Build application bundle
-        run: python build_executable.py --mode onedir --clean
+      - name: Build and check the bundle
+        run: uv run --no-sync python build_executable.py --clean --self-test
 
-      - name: Ensure Inno Setup is available
+      - name: Compile the installer
         shell: pwsh
+        env:
+          VERSION: ${{ steps.ref.outputs.version }}
         run: |
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) {
-            Write-Host "Inno Setup not present on the runner; installing via Chocolatey."
-            choco install innosetup -y --no-progress
-          }
-          if (-not (Test-Path $iscc)) { throw "ISCC.exe not found at $iscc" }
-          "ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-
-      - name: Compile installer
-        shell: pwsh
-        run: |
-          & "$env:ISCC" "/DMyAppVersion=${{ steps.version.outputs.version }}" installer\jp2subs.iss
+          if (-not (Test-Path $iscc)) { throw "Inno Setup 6 is not on this runner any more" }
+          & "$iscc" "/DMyAppVersion=$env:VERSION" installer\jp2subs.iss
           if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE" }
 
       - name: Checksum
@@ -118,27 +120,50 @@ jobs:
           "$hash  $($setup.Name)" | Out-File -FilePath "dist\installer\$($setup.Name).sha256" -Encoding ascii
           Write-Host "$($setup.Name): $hash ($([math]::Round($setup.Length/1MB,1)) MB)"
 
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+      # Lets anyone confirm that this file came out of this workflow:
+      #   gh attestation verify <installer> --repo nishizumi-maho/Nishizumi-Translations
+      - name: Attest where the installer was built
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/installer/*.exe
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-installer
           path: dist/installer/*
           retention-days: 14
 
+      # Only once everything above has worked, so a failed build never leaves a
+      # tag behind.
+      - name: Create the tag
+        if: steps.ref.outputs.exists != 'true'
+        shell: bash
+        env:
+          TAG: ${{ steps.ref.outputs.tag }}
+          VERSION: ${{ steps.ref.outputs.version }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" -m "Nishizumi Translations $VERSION"
+          git push origin "refs/tags/$TAG"
+
       - name: Publish to the GitHub release
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.ref.outputs.tag }}
+          VERSION: ${{ steps.ref.outputs.version }}
         run: |
-          $tag = "${{ steps.version.outputs.tag }}"
-          $assets = (Get-ChildItem dist\installer\* | ForEach-Object { $_.FullName })
-          $exists = gh release view $tag 2>$null
+          $assets = Get-ChildItem dist\installer\* | ForEach-Object { $_.FullName }
+          gh release view $env:TAG *> $null
           if ($LASTEXITCODE -eq 0) {
-            Write-Host "Updating existing release $tag"
-            gh release upload $tag $assets --clobber
+            Write-Host "Updating existing release $env:TAG"
+            gh release upload $env:TAG $assets --clobber
           } else {
-            Write-Host "Creating release $tag"
-            gh release create $tag $assets `
-              --title "Nishizumi Translations ${{ steps.version.outputs.version }}" `
-              --generate-notes
+            Write-Host "Creating release $env:TAG"
+            $options = @("--title", "Nishizumi Translations $env:VERSION", "--generate-notes")
+            if ($env:VERSION -match "-") { $options += "--prerelease" }
+            gh release create $env:TAG $assets @options
           }
+          if ($LASTEXITCODE -ne 0) { throw "The release was not published" }

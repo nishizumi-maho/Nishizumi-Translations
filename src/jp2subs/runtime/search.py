@@ -1,8 +1,8 @@
 """Search Hugging Face for Whisper models the app can actually load.
 
 The catalog ships a curated list, but new Whisper releases and community
-fine-tunes appear constantly. Anything published in CTranslate2 format works
-here without the app needing an update.
+fine-tunes appear constantly. Anything published for faster-whisper
+(CTranslate2) or for whisper.cpp (ggml) works here without an app update.
 """
 from __future__ import annotations
 
@@ -10,23 +10,18 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
+from .catalog import CT2, GGML, can_run
 from .download import fetch_json, remote_size
+from .manager import choose_model_files
 
 API = "https://huggingface.co/api/models"
 RESOLVE = "https://huggingface.co/{repo}/resolve/main/{path}"
 
-#: A CTranslate2 model directory is recognised by these two files.
-REQUIRED_FILES = ("model.bin", "config.json")
-
 #: Suggestions offered before the user types anything.
-SUGGESTED_QUERIES = (
-    "faster-whisper",
-    "whisper japanese",
-    "faster-whisper turbo",
-    "kotoba-whisper",
-    "whisper anime",
-    "ct2 whisper",
-)
+SUGGESTED_QUERIES = {
+    GGML: ("whisper ggml japanese", "whisper anime ggml", "whisper turbo ggml"),
+    CT2: ("faster-whisper japanese", "whisper anime ct2", "faster-whisper turbo"),
+}
 
 
 @dataclass
@@ -50,8 +45,27 @@ class SearchResult:
         return self.repo_id.split("/")[-1]
 
     @property
+    def engine(self) -> str:
+        """``ct2``, ``ggml``, or an empty string when neither engine can load it."""
+
+        return choose_model_files([{"rfilename": name} for name in self.files])[0]
+
+    @property
+    def weights(self) -> str:
+        """The file that is effectively the whole download."""
+
+        engine, chosen = choose_model_files([{"rfilename": name} for name in self.files])
+        if engine == CT2:
+            return "model.bin"
+        return str(chosen[0]["rfilename"]) if chosen else ""
+
+    @property
     def is_loadable(self) -> bool:
-        return all(name in self.files for name in REQUIRED_FILES)
+        return bool(self.engine)
+
+    @property
+    def license(self) -> str:
+        return next((tag.split(":", 1)[1] for tag in self.tags if tag.startswith("license:")), "")
 
 
 def _to_result(payload: dict) -> SearchResult:
@@ -67,30 +81,28 @@ def _to_result(payload: dict) -> SearchResult:
 
 
 def _model_size(result: SearchResult) -> int:
-    """Weight file size, which is effectively the whole download."""
-
-    return remote_size(RESOLVE.format(repo=result.repo_id, path="model.bin"))
+    path = urllib.parse.quote(result.weights)
+    return remote_size(RESOLVE.format(repo=result.repo_id, path=path))
 
 
 def _fill_sizes(results: list[SearchResult]) -> None:
     if not results:
         return
     with ThreadPoolExecutor(max_workers=8) as pool:
-        for result, size in zip(results, pool.map(_model_size, results)):
+        for result, size in zip(results, pool.map(_model_size, results), strict=True):
             result.size = size
 
 
-def search_models(query: str, *, limit: int = 20, with_sizes: bool = True) -> list[SearchResult]:
-    """Return CTranslate2-compatible models matching ``query``.
+def search_models(
+    query: str, *, limit: int = 20, with_sizes: bool = True, engine: str = ""
+) -> list[SearchResult]:
+    """Return loadable models matching ``query``, for one engine or for both.
 
     ``full=true`` makes Hugging Face include each repository's file list in the
     search response, so one request is enough to tell whether a model is usable.
     """
 
-    text = (query or "").strip()
-    if not text:
-        text = "faster-whisper"
-
+    text = (query or "").strip() or ("whisper ggml" if engine == GGML else "faster-whisper")
     params = {
         "search": text,
         "limit": max(limit * 3, 30),
@@ -99,11 +111,14 @@ def search_models(query: str, *, limit: int = 20, with_sizes: bool = True) -> li
         "direction": -1,
     }
     payloads = fetch_json(f"{API}?{urllib.parse.urlencode(params)}")
-    if not isinstance(payloads, list):  # pragma: no cover - defensive
+    if not isinstance(payloads, list):
         return []
 
     results = [_to_result(item) for item in payloads]
-    usable = [item for item in results if item.repo_id and item.is_loadable][:limit]
+    usable = [
+        item for item in results
+        if item.repo_id and item.is_loadable and engine in ("", item.engine) and can_run(item.engine)
+    ][:limit]  # fmt: skip
 
     if with_sizes:
         _fill_sizes(usable)
@@ -125,7 +140,7 @@ def inspect_repo(repo_id: str, *, with_size: bool = True) -> SearchResult | None
 
     try:
         payload = fetch_json(f"{API}/{cleaned}")
-    except Exception:
+    except Exception:  # noqa: BLE001 - a wrong or private id simply is not found
         return None
 
     payload.setdefault("modelId", cleaned)

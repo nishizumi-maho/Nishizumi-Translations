@@ -12,7 +12,7 @@ from PySide6 import QtCore, QtWidgets
 
 from ..runtime import store
 from ..runtime.manager import manager
-from .workers import RelocateWorker
+from .workers import RelocateWorker, busy
 
 
 def location_summary() -> str:
@@ -26,9 +26,22 @@ def location_summary() -> str:
     return f"Components will be installed in {where} · {free} free"
 
 
+def _in_use(parent: QtWidgets.QWidget) -> bool:
+    """Say so when a job is using the folder: files that are open cannot be moved."""
+
+    if not busy():
+        return False
+    QtWidgets.QMessageBox.information(
+        parent, "Something is still running", "Wait for the job or download to finish, or cancel it first."
+    )
+    return True
+
+
 def change_location(parent: QtWidgets.QWidget) -> bool:
     """Ask for a new folder and switch to it. True when the location changed."""
 
+    if _in_use(parent):
+        return False
     forced = store.env_override()
     if forced:
         QtWidgets.QMessageBox.information(
@@ -73,7 +86,7 @@ def reset_location(parent: QtWidgets.QWidget) -> bool:
     """Go back to the standard per-user folder."""
 
     default = store.default_data_dir()
-    if store.data_dir() == default:
+    if store.data_dir() == default or _in_use(parent):
         return False
     answer = QtWidgets.QMessageBox.question(
         parent,
@@ -116,7 +129,7 @@ def _tidy_target(parent: QtWidgets.QWidget, chosen: Path) -> Path | None:
 def _ask_about_existing(parent: QtWidgets.QWidget, current: Path, target: Path) -> bool | None:
     """True to move what is installed, False to leave it, None to cancel."""
 
-    used = store.dir_size(current)
+    used = store.used_space(current)
     if not used:
         return False
 
@@ -172,16 +185,12 @@ def _run_relocation(parent: QtWidgets.QWidget, target: Path | None, move_existin
     dialog.setAutoClose(False)
     dialog.setValue(0)
 
+    before = store.data_dir()
     outcome: dict[str, str] = {}
     loop = QtCore.QEventLoop(parent)
 
-    def on_progress(moved: int, total: int, detail: str) -> None:
-        if total > 0:
-            dialog.setValue(min(int(moved * 100 / total), 100))
-        dialog.setLabelText(detail or "Moving files...")
-
-    def on_finished(location: str) -> None:
-        outcome["location"] = location
+    def on_finished(location: object) -> None:
+        outcome["location"] = str(location)
         loop.quit()
 
     def on_failed(message: str) -> None:
@@ -189,10 +198,11 @@ def _run_relocation(parent: QtWidgets.QWidget, target: Path | None, move_existin
         loop.quit()
 
     worker = RelocateWorker(target, move_existing=move_existing)
-    worker.signals.progress.connect(on_progress)
-    worker.signals.finished.connect(on_finished)
+    worker.signals.progress.connect(dialog.setValue)
+    worker.signals.detail.connect(dialog.setLabelText)
+    worker.signals.done.connect(on_finished)
     worker.signals.failed.connect(on_failed)
-    QtCore.QThreadPool.globalInstance().start(worker)
+    worker.start()
     loop.exec()
     dialog.close()
 
@@ -202,9 +212,8 @@ def _run_relocation(parent: QtWidgets.QWidget, target: Path | None, move_existin
         )
         return False
 
-    QtWidgets.QMessageBox.information(
-        parent,
-        "Location updated",
-        f"Models and tools are now installed in\n{outcome.get('location', store.data_dir())}",
-    )
+    text = f"Models and tools are now installed in\n{outcome.get('location', store.data_dir())}"
+    if move_existing and store.used_space(before):
+        text += f"\n\nSome files were in use and are still in\n{before}\nYou can delete them once the app is closed."
+    QtWidgets.QMessageBox.information(parent, "Location updated", text)
     return True

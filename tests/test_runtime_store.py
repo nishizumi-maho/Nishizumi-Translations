@@ -1,4 +1,7 @@
+import sys
 from pathlib import Path
+
+import pytest
 
 from jp2subs.runtime import store
 
@@ -53,6 +56,18 @@ def test_remove_path_handles_files_dirs_and_absence(tmp_path):
 
     assert not target_file.exists()
     assert not target_dir.exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="other systems delete files that are open")
+def test_remove_path_says_what_is_in_use(tmp_path, monkeypatch):
+    monkeypatch.setattr(store.time, "sleep", lambda seconds: None)
+    folder = tmp_path / "cuda"
+    folder.mkdir()
+    (folder / "free.dll").write_bytes(b"0")
+    with (folder / "cublas.dll").open("wb"), pytest.raises(OSError, match=r"cublas\.dll could not be deleted"):
+        store.remove_path(folder)
+    store.remove_path(folder)
+    assert not folder.exists()
 
 
 def test_free_space_walks_up_to_an_existing_parent(tmp_path):

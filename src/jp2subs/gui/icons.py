@@ -66,6 +66,10 @@ _SHAPES: dict[str, list[tuple]] = {
         ("arc", 12, 12, 8, 40, 280),
         ("poly", 17, 3, 19, 7, 15, 8),
     ],
+    "search": [
+        ("circle", 10.5, 10.5, 6),
+        ("line", 15, 15, 20, 20),
+    ],
     "plus": [
         ("line", 12, 5, 12, 19),
         ("line", 5, 12, 19, 12),
@@ -119,8 +123,9 @@ def pixmap(name: str, size: int = 20, color: str | QtGui.QColor | None = None, w
 
     painter = QtGui.QPainter(canvas)
     painter.setRenderHint(QtGui.QPainter.Antialiasing)
-    scale = size / _GRID
-    painter.scale(scale * ratio, scale * ratio)
+    # The pixmap knows its pixel ratio, so the painter already works in
+    # device-independent units.
+    painter.scale(size / _GRID, size / _GRID)
 
     color_value = _pen_color(color)
     pen = QtGui.QPen(color_value)
@@ -169,7 +174,6 @@ def app_logo(size: int = 40) -> QtGui.QPixmap:
     colors = theme.active_palette()
     painter = QtGui.QPainter(canvas)
     painter.setRenderHint(QtGui.QPainter.Antialiasing)
-    painter.scale(ratio, ratio)
 
     gradient = QtGui.QLinearGradient(0, 0, size, size)
     gradient.setColorAt(0.0, QtGui.QColor(colors.accent_hover))

@@ -1,266 +1,720 @@
+"""Translation: every line gets its own translation, or none, but never its neighbour's."""
+from __future__ import annotations
+
+import io
+import json
+import re
+import urllib.error
+
 import pytest
 
-from jp2subs.config import AppConfig
+from jp2subs import keystore
+from jp2subs.config import AppConfig, save_config
 from jp2subs.models import MasterDocument, Meta, Segment
+from jp2subs.process import Cancelled
 from jp2subs.translation import (
     DEEPL,
+    LOCAL,
     OFFLINE,
     OPENAI,
+    Context,
     DeepLProvider,
+    LocalProvider,
     OpenAICompatibleProvider,
+    TranslationError,
     available_engines,
     build_provider,
-    is_translation_available,
+    engine,
     languages,
-    parse_numbered,
+    lines,
+    parse_glossary,
+    presets,
+    providers,
     translate_document,
 )
-from jp2subs.translation.providers import Cancelled, _blank_safe
+from jp2subs.translation.chat import ChatClient, Refused, Truncated, list_models, strip_reasoning
+
+EN = languages.get("en")
 
 
-class FakeProvider:
-    """Records what it was asked to translate and echoes a tagged string."""
+def _doc(count: int = 3, step: float = 1.0) -> MasterDocument:
+    segments = [Segment(i + 1, i * step, i * step + 0.9, f"行{i + 1}") for i in range(count)]
+    return MasterDocument(Meta(source="test"), segments)
 
-    name = "fake"
+
+class Echo:
+    """Translates by adding the language, and remembers what it was told."""
+
+    name = "echo"
+    batch_size = 2
 
     def __init__(self):
-        self.calls: list[tuple[tuple[str, ...], str]] = []
+        self.calls = []
+        self.closed = 0
 
-    def translate(self, lines, target, *, is_cancelled=None):
-        self.calls.append((tuple(lines), target.code))
-        return [f"{target.code}:{line}" if line.strip() else "" for line in lines]
+    def translate(self, wanted, target, *, context=None, is_cancelled=None):
+        self.calls.append((tuple(wanted), context))
+        return [f"{target.code}:{line}" for line in wanted]
 
-
-def _doc(count: int = 3) -> MasterDocument:
-    return MasterDocument(
-        meta=Meta(source="test"),
-        segments=[
-            Segment(id=index + 1, start=float(index), end=float(index + 1), ja_raw=f"行{index + 1}")
-            for index in range(count)
-        ],
-    )
+    def close(self):
+        self.closed += 1
 
 
 # -- languages -------------------------------------------------------------
 
 
-def test_language_lookup_is_forgiving():
-    assert languages.get("en").name == "English"
+def test_languages_are_found_forgivingly():
     assert languages.get("PT-br").code == "pt-BR"
     assert languages.get("pt_BR").code == "pt-BR"
+    assert languages.get("zh").code == "zh-Hans"
     assert languages.get("nope") is None
-    assert languages.get("") is None
+    assert [item.code for item in languages.resolve_many(["en", "en", "zzz", "pt-BR"])] == ["en", "pt-BR"]
 
 
-def test_language_codes_are_unique():
+def test_every_language_is_complete():
     codes = [item.code for item in languages.LANGUAGES]
     assert len(codes) == len(set(codes))
-
-
-def test_every_language_has_an_nllb_code():
     for item in languages.LANGUAGES:
-        assert item.nllb and "_" in item.nllb, item.code
+        assert re.fullmatch(r"[a-z]{3}", item.iso3), item.code
+        assert re.fullmatch(r"[a-z]{3}_[A-Z][a-z]{3}", item.nllb), item.code
+        assert item.deepl, item.code
 
 
-def test_resolve_many_dedupes_and_skips_unknown():
-    resolved = languages.resolve_many(["en", "en", "zzz", "pt-BR"])
-
-    assert [item.code for item in resolved] == ["en", "pt-BR"]
-
-
-def test_deepl_supported_is_a_subset():
-    supported = languages.deepl_supported()
-
-    assert all(item.deepl for item in supported)
-    assert len(supported) < len(languages.LANGUAGES)
+@pytest.mark.parametrize(
+    ("name", "code"),
+    [("subs_pt-BR.srt", "pt-BR"), ("subs_en_bilingual.ass", "en"), ("Movie.fr.srt", "fr"), ("Movie.srt", None), ("subs_final.srt", None)],
+)
+def test_the_language_in_a_file_name(name, code):
+    found = languages.from_file_name(name)
+    assert (found.code if found else None) == code
 
 
-# -- document orchestration ------------------------------------------------
+def test_the_glossary_format_is_forgiving():
+    text = "# names\n西住みほ = Miho Nishizumi\n黒森峰→Kuromorimine\n戦車道：Tankery\nbroken line\n = nothing\n"
+
+    assert parse_glossary(text) == (("西住みほ", "Miho Nishizumi"), ("黒森峰", "Kuromorimine"), ("戦車道", "Tankery"))
 
 
-def test_translate_document_fills_every_language():
-    doc = _doc()
-    provider = FakeProvider()
-
-    translate_document(doc, ["en", "pt-BR"], provider=provider)
-
-    for segment in doc.segments:
-        assert segment.translations["en"] == f"en:{segment.ja_raw}"
-        assert segment.translations["pt-BR"] == f"pt-BR:{segment.ja_raw}"
+# -- whole documents -------------------------------------------------------
 
 
-def test_translate_document_reports_progress():
-    doc = _doc(5)
+def test_every_line_and_language_is_filled():
+    doc = translate_document(_doc(5), ["en", "pt-BR"], provider=Echo(), glossary="", synopsis="")
+
+    assert [segment.translations for segment in doc.segments][4] == {"en": "en:行5", "pt-BR": "pt-BR:行5"}
+
+
+def test_the_translator_sees_the_lines_around():
+    provider = Echo()
+    translate_document(_doc(5), ["en"], provider=provider, glossary="行 = line", synopsis="A test.")
+    second = provider.calls[1][1]
+
+    assert second.before == (("行1", "en:行1"), ("行2", "en:行2"))
+    assert second.after == ("行5",)
+    assert second.glossary == (("行", "line"),)
+    assert second.synopsis == "A test."
+    assert len(second.seconds) == 2
+
+
+def test_a_new_scene_starts_without_the_old_one():
+    provider = Echo()
+    translate_document(_doc(4, step=60.0), ["en"], provider=provider, glossary="", synopsis="")
+
+    assert all(context.before == () for _, context in provider.calls)
+
+
+def test_progress_covers_the_whole_stage():
     events = []
+    translate_document(_doc(6), ["en"], provider=Echo(), glossary="", synopsis="", on_progress=events.append)
 
-    translate_document(doc, ["en"], provider=FakeProvider(), block_size=2, on_progress=events.append)
-
-    assert events
-    assert all(event.stage == "Translate" for event in events)
-    assert events[-1].percent == 92  # top of the Translate range
-    assert events[0].percent < events[-1].percent
+    percents = [event.percent for event in events]
+    assert percents == sorted(percents) and percents[-1] == 92
 
 
-def test_translate_document_batches_by_block_size():
-    doc = _doc(5)
-    provider = FakeProvider()
+def test_a_borrowed_translator_stays_open_and_an_own_one_is_closed(monkeypatch):
+    provider = Echo()
+    translate_document(_doc(), ["en"], provider=provider, glossary="", synopsis="")
+    assert provider.closed == 0
 
-    translate_document(doc, ["en"], provider=provider, block_size=2)
-
-    assert [len(call[0]) for call in provider.calls] == [2, 2, 1]
-
-
-def test_translate_document_requires_a_language():
-    with pytest.raises(ValueError):
-        translate_document(_doc(), [], provider=FakeProvider())
-
-    with pytest.raises(ValueError):
-        translate_document(_doc(), ["klingon"], provider=FakeProvider())
+    # A model left loaded would keep gigabytes of video memory.
+    monkeypatch.setattr(engine, "build_provider", lambda *a, **k: provider)
+    translate_document(_doc(), ["en"], engine=LOCAL, glossary="", synopsis="")
+    assert provider.closed == 1
+    monkeypatch.setattr(provider, "translate", lambda *a, **k: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        translate_document(_doc(), ["en"], engine=LOCAL, glossary="", synopsis="")
+    assert provider.closed == 2
 
 
-def test_translate_document_stops_when_cancelled():
-    doc = _doc(10)
+def test_lines_without_a_translation_are_marked():
+    class Gappy(Echo):
+        def translate(self, wanted, target, **_):
+            return ["" if line == "行2" else "x" for line in wanted]
 
+    log = []
+    doc = translate_document(_doc(), ["en"], provider=Gappy(), glossary="", synopsis="", on_log=log.append)
+
+    assert [segment.note for segment in doc.segments] == ["", "Not translated into English", ""]
+    assert "1 line(s)" in log[0]
+
+
+def test_an_interrupted_translation_continues_where_it_stopped():
+    class Flaky(Echo):
+        def __init__(self, name, good_for):
+            super().__init__()
+            self.name, self.left = name, good_for
+
+        def translate(self, wanted, target, **options):
+            if not self.left:
+                raise TranslationError("gone")
+            self.left -= 1
+            return [f"{self.name}:{line}" for line in super().translate(wanted, target, **options)]
+
+    doc = _doc(8)
+    with pytest.raises(TranslationError):
+        translate_document(doc, ["en"], provider=Flaky("first", 3), glossary="", synopsis="")
+    # Another translator starts over, and what the first one left does not count as its own.
+    with pytest.raises(TranslationError):
+        translate_document(doc, ["en"], provider=Flaky("second", 1), glossary="", synopsis="")
+    last = Flaky("second", 9)
+    translate_document(doc, ["en"], provider=last, glossary="", synopsis="")
+
+    assert [segment.translations["en"] for segment in doc.segments] == [f"second:en:行{n}" for n in range(1, 9)]
+    assert len(last.calls) == 3
+
+
+def test_a_translator_without_one_usable_answer_has_failed():
+    class Silent(Echo):
+        def translate(self, wanted, target, **options):
+            super().translate(wanted, target, **options)
+            return [""] * len(wanted)
+
+    silent = Silent()
+    with pytest.raises(TranslationError, match="None of the first 10 lines came back as English"):
+        translate_document(_doc(40), ["en"], provider=silent, glossary="", synopsis="")
+    assert len(silent.calls) == 5  # and not 20
+    notes = MasterDocument(Meta(source=""), [Segment(1, 0, 1, "♪♪")])
+    translate_document(notes, ["en"], provider=Silent(), glossary="", synopsis="")  # nothing to translate in it
+
+
+def test_stopping_and_wrong_input():
     with pytest.raises(Cancelled):
-        translate_document(
-            doc, ["en"], provider=FakeProvider(), block_size=2, is_cancelled=lambda: True
-        )
+        translate_document(_doc(), ["en"], provider=Echo(), glossary="", synopsis="", is_cancelled=lambda: True)
+    with pytest.raises(ValueError):
+        translate_document(_doc(), ["klingon"], provider=Echo())
+    empty = MasterDocument(Meta(source=""), [])
+    assert translate_document(empty, ["en"], provider=Echo()) is empty
 
 
-def test_translate_document_handles_an_empty_document():
-    doc = MasterDocument(meta=Meta(source="test"), segments=[])
-
-    assert translate_document(doc, ["en"], provider=FakeProvider()) is doc
+# -- keeping lines apart ---------------------------------------------------
 
 
-def test_translate_document_accepts_language_objects():
-    doc = _doc(1)
+class FakeChat:
+    """Answers with what a test's function makes of the request."""
 
-    translate_document(doc, [languages.get("es")], provider=FakeProvider())
+    def __init__(self, answer):
+        self.answer = answer
+        self.requests = []
 
-    assert doc.segments[0].translations["es"]
-
-
-# -- providers -------------------------------------------------------------
-
-
-def test_blank_safe_keeps_positions():
-    payload, indexes = _blank_safe(["a", "", "  ", "b"])
-
-    assert payload == ["a", "b"]
-    assert indexes == [0, 3]
-
-
-def test_parse_numbered_reads_various_separators():
-    assert parse_numbered("1. one\n2) two\n3 - three", 3) == ["one", "two", "three"]
+    def complete(self, messages, *, schema=None, is_cancelled=None):
+        content = messages[-1]["content"]
+        if schema is None:
+            self.requests.append(content)
+            return self.answer(None, content)
+        body = json.loads(content)
+        self.requests.append(body)
+        return self.answer(body, messages[0]["content"])
 
 
-def test_parse_numbered_falls_back_to_line_order():
-    assert parse_numbered("one\ntwo", 2) == ["one", "two"]
+def _translator(answer, **options):
+    client = FakeChat(answer)
+    return lines.LineTranslator(client, **options), client
 
 
-def test_parse_numbered_pads_missing_lines():
-    assert parse_numbered("1. only", 3) == ["only", "", ""]
+def _good(body, _system):
+    return json.dumps({"lines": [{"id": line["id"], "text": _meaning(line["ja"])} for line in body["lines"]]})
 
 
-def test_parse_numbered_ignores_out_of_range_indexes():
-    assert parse_numbered("9. stray\n1. good", 2) == ["good", ""]
+def _meaning(ja: str) -> str:
+    return f"T{'一二三四五六七八九'.index(ja) + 1}" if ja in "一二三四五六七八九" else ja.upper()
 
 
-def test_deepl_picks_the_host_from_the_key():
-    assert "api-free.deepl.com" in DeepLProvider(api_key="abc:fx").endpoint
-    assert "api.deepl.com" in DeepLProvider(api_key="abc").endpoint
+def test_lines_are_matched_by_number_not_by_place():
+    def shuffled(body, system):
+        answer = json.loads(_good(body, system))
+        answer["lines"].reverse()
+        return "Sure! Here you go:\n```json\n" + json.dumps(answer) + "\n```"
+
+    translator, _ = _translator(shuffled)
+    assert translator.translate(["一", "", "二", "三"], EN) == ["T1", "", "T2", "T3"]
 
 
-def test_deepl_requires_a_key_and_a_supported_language():
-    with pytest.raises(RuntimeError, match="API key"):
-        DeepLProvider(api_key="").translate(["行"], languages.get("en"))
+def test_a_skipped_line_never_shifts_the_others():
+    # Version 2 moved every line after the gap up by one.
+    def forgetful(body, _system):
+        if body is None:
+            return "alone"
+        return json.dumps({"lines": [{"id": line["id"], "text": line["ja"].upper()} for line in body["lines"] if line["ja"] != "b"]})
 
-    with pytest.raises(RuntimeError, match="does not offer"):
-        DeepLProvider(api_key="abc").translate(["行"], languages.get("th"))
+    translator, client = _translator(forgetful)
 
-
-def test_deepl_skips_the_network_for_blank_input():
-    assert DeepLProvider(api_key="abc").translate(["", "  "], languages.get("en")) == ["", ""]
-
-
-def test_openai_provider_builds_its_endpoint():
-    provider = OpenAICompatibleProvider(base_url="http://localhost:1234/v1/")
-
-    assert provider.endpoint == "http://localhost:1234/v1/chat/completions"
+    assert translator.translate(["a", "b", "c"], EN) == ["A", "alone", "C"]
+    # Only the missing one was asked for again.
+    assert [line["ja"] for line in client.requests[1]["lines"]] == ["b"]
 
 
-def test_openai_provider_parses_a_reply(monkeypatch):
-    captured = {}
+def test_a_merged_answer_is_not_trusted():
+    def doubled(body, system):
+        if body and len(body["lines"]) > 1:
+            return json.dumps({"lines": [{"id": 1, "text": "both"}, {"id": 1, "text": "again"}]})
+        return _good(body, system)
 
-    def fake_post(url, payload, *, headers=None, timeout=None):
-        captured["url"] = url
-        captured["payload"] = payload
-        return {"choices": [{"message": {"content": "1. Hello\n2. World"}}]}
-
-    monkeypatch.setattr("jp2subs.translation.providers.post_json", fake_post)
-    provider = OpenAICompatibleProvider(api_key="k", model="test-model")
-
-    result = provider.translate(["こんにちは", "世界"], languages.get("en"))
-
-    assert result == ["Hello", "World"]
-    assert captured["payload"]["model"] == "test-model"
-    assert "English" in captured["payload"]["messages"][0]["content"]
+    translator, _ = _translator(doubled)
+    assert translator.translate(["一", "二"], EN) == ["T1", "T2"]
 
 
-def test_openai_provider_raises_without_choices(monkeypatch):
-    monkeypatch.setattr(
-        "jp2subs.translation.providers.post_json", lambda *a, **k: {"error": "nope"}
+def test_a_model_that_counts_its_own_way_never_shifts_a_line():
+    def from_one(body, system):
+        if len(body["lines"]) > 4:
+            raise Truncated("cut off")
+        return json.dumps({"lines": [{"id": n, "text": _meaning(line["ja"])} for n, line in enumerate(body["lines"], 1)]})
+
+    translator, _ = _translator(from_one)
+    assert translator.translate(list("一二三四五六七八"), EN) == [f"T{n}" for n in range(1, 9)]
+
+    def from_zero(body, system):
+        if body is None:
+            return _meaning(system[-1])
+        return json.dumps({"lines": [{"id": n, "text": _meaning(line["ja"])} for n, line in enumerate(body["lines"])]})
+
+    translator, _ = _translator(from_zero)
+    assert translator.translate(list("一二三"), EN) == ["T1", "T2", "T3"]
+
+
+@pytest.mark.parametrize("change", ["merge", "split"])
+def test_a_model_that_merges_or_splits_a_line_never_shifts_the_rest(change):
+    def sloppy(body, system):
+        if body is None:
+            return _meaning(system[-1])
+        texts = [_meaning(line["ja"]) for line in body["lines"]]
+        if len(texts) > 2:
+            texts[1:3] = [texts[1] + texts[2]] if change == "merge" else [texts[1], texts[1], texts[2]]
+        return json.dumps({"lines": [{"id": n, "text": text} for n, text in enumerate(texts, 1)]})
+
+    translator, _ = _translator(sloppy)
+    assert translator.translate(list("一二三四五六七八"), EN) == [f"T{n}" for n in range(1, 9)]
+
+
+def test_a_line_that_never_works_stays_empty_and_is_reported():
+    def stubborn(body, system):
+        return "" if body is None else json.dumps({"lines": [{"id": n["id"], "text": "" if n["ja"] == "変" else "ok"} for n in body["lines"]]})
+
+    translator, _ = _translator(stubborn)
+
+    assert translator.translate(["良", "変"], EN) == ["ok", ""]
+    assert [line for line, _reason in translator.failures] == ["変"]
+
+
+def test_an_answer_that_is_too_long_is_asked_for_in_halves():
+    sizes = []
+
+    def limited(body, system):
+        sizes.append(len(body["lines"]))
+        if len(body["lines"]) > 2:
+            raise Truncated("cut off")
+        return _good(body, system)
+
+    translator, _ = _translator(limited)
+    assert translator.translate(["一", "二", "三", "四"], EN) == ["T1", "T2", "T3", "T4"]
+    assert sizes == [4, 2, 2]
+
+
+def test_a_refused_line_does_not_take_the_scene_with_it():
+    def prudish(body, system):
+        if body is None or any(line["ja"] == "禁" for line in body["lines"]):
+            raise Refused("no")
+        return _good(body, system)
+
+    translator, _ = _translator(prudish)
+    assert translator.translate(["一", "禁", "三"], EN) == ["T1", "", "T3"]
+
+
+def test_what_cannot_be_a_translation_is_rejected():
+    assert not lines.acceptable("おはよう", "", EN)
+    assert not lines.acceptable("おはよう", "おはようございます", EN)
+    assert not lines.acceptable("はい", "word " * 100, EN)
+    assert lines.acceptable("「さくら」って読むの？", "Do you read it さくら, as in cherry blossom?", EN)
+
+
+def test_the_request_carries_names_context_and_room():
+    translator, client = _translator(_good, keep_honorifics=False)
+    context = Context(before=(("前", "before"),), after=("後",), glossary=(("美咲", "Misaki"), ("別人", "Other")), synopsis="A drama.", seconds=(1.0, 4.0))
+    translator.translate(["美咲だ", "二"], EN, context=context)
+    [body] = client.requests
+
+    assert body["about"] == "A drama."
+    assert body["glossary"] == {"美咲": "Misaki"}  # only what occurs
+    assert body["before"] == [{"ja": "前", "text": "before"}]
+    assert body["after"] == ["後"]
+    assert body["lines"][0]["limit"] < body["lines"][1]["limit"]
+
+
+def test_numbered_lists_are_read_without_guessing():
+    assert lines.parse_answer("1. one\n2) two\n3 - three") == {1: "one", 2: "two", 3: "three"}
+    assert lines.parse_answer("one\ntwo") == {}
+
+
+# -- the chat client -------------------------------------------------------
+
+
+@pytest.fixture
+def chat(server):
+    """A chat service on this computer and a client for it."""
+
+    def start(*answers, **options):
+        queue = list(answers)
+
+        def answer(request):
+            status, body = queue.pop(0) if len(queue) > 1 else queue[0]
+            request.reply(status, json.dumps(body).encode())
+
+        server.routes["/v1/chat/completions"] = answer
+        client = ChatClient(f"{server.url}/v1", "m", **options)
+        return client, lambda: [json.loads(request[3]) for request in server.requests]
+
+    return start
+
+
+def _message(text, **extra):
+    return 200, {"choices": [{"message": {"content": text}, "finish_reason": "stop", **extra}]}
+
+
+def test_fields_a_service_dislikes_are_dropped_and_not_sent_again(chat):
+    client, sent = chat(
+        (400, {"error": {"message": "Unsupported parameter: 'temperature'"}}),
+        (400, {"error": {"message": "response_format json_schema is not supported"}}),
+        _message("hi"),
+        temperature=0.2,
     )
 
-    with pytest.raises(RuntimeError, match="no choices"):
-        OpenAICompatibleProvider().translate(["行"], languages.get("en"))
+    assert client.complete([{"role": "user", "content": "x"}], schema={"type": "object"}) == "hi"
+    client.complete([{"role": "user", "content": "y"}], schema={"type": "object"})
+    first, *_, last = sent()
+    assert "temperature" in first and first["response_format"]["type"] == "json_schema"
+    assert "temperature" not in last and last["response_format"]["type"] == "json_object"
+    assert len(sent()) == 4
 
 
-# -- engine selection ------------------------------------------------------
+def test_a_busy_service_is_waited_for_and_an_empty_account_is_not(chat, monkeypatch):
+    waits = []
+    monkeypatch.setattr("jp2subs.translation.chat.pause", lambda seconds, is_cancelled: waits.append(seconds))
+    client, sent = chat((429, {"error": "slow down"}), (503, {}), _message("ok"))
+    assert client.complete([]) == "ok"
+    assert len(sent()) == 3
+
+    # Gemini talks of billing even when it only means this minute.
+    minute = {"message": "You exceeded your current quota, please check your plan and billing details. Please retry in 31.2s."}
+    client, _ = chat((429, {"error": minute}), _message("ok"))
+    assert client.complete([]) == "ok" and waits[-1] == pytest.approx(32.2)
+
+    client, sent = chat((429, {"error": {"code": "insufficient_quota", "message": "Add credit"}}))
+    before = len(sent())
+    with pytest.raises(TranslationError, match="Add credit"):
+        client.complete([])
+    assert len(sent()) == before + 1
 
 
-def test_available_engines_reports_readiness(monkeypatch):
-    monkeypatch.setattr("jp2subs.translation.engine.manager.has_translation_model", lambda: False)
+def test_a_router_without_a_match_gets_a_plainer_request(chat):
+    routing = {"error": {"message": "No endpoints found that can handle the requested parameters. To learn more about provider routing, visit x"}}
+    client, sent = chat((404, routing), _message("ok"), extras={"provider": {"require_parameters": True}, "reasoning": {}})
+
+    assert client.complete([]) == "ok"
+    assert "provider" in sent()[0] and "provider" not in sent()[1]
+
+
+@pytest.mark.parametrize(("status", "message"), [(403, "Your input was flagged"), (400, "invalid_prompt")])
+def test_an_objection_to_the_text_is_about_that_text_only(chat, status, message):
+    client, sent = chat((status, {"error": {"message": message}}), extras={"store": False})
+    before = len(sent())
+    with pytest.raises(Refused, match=message):
+        client.complete([])
+    assert len(sent()) == before + 1
+
+
+def test_a_failure_reported_inside_an_answer(chat, monkeypatch):
+    monkeypatch.setattr("jp2subs.translation.chat.pause", lambda seconds, is_cancelled: None)
+    late = (200, {"error": {"code": 502, "message": "Provider returned error"}})
+    client, sent = chat(late, late, _message("ok"))
+    assert client.complete([]) == "ok" and len(sent()) == 3
+
+    client, _ = chat((200, {"error": {"code": 403, "message": "Your input was flagged"}}))
+    with pytest.raises(Refused):
+        client.complete([])
+
+
+def test_nothing_at_home_goes_through_a_proxy(chat, monkeypatch):
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+    monkeypatch.delenv("no_proxy", raising=False)
+    client, _ = chat(_message("ok"))
+
+    assert client.complete([]) == "ok"
+
+
+def test_odd_answers_are_understood(chat):
+    client, _ = chat(_message("half", finish_reason="length"))
+    with pytest.raises(Truncated):
+        client.complete([])
+    client, _ = chat((200, {"choices": [{"message": {"refusal": "I can't"}}]}))
+    with pytest.raises(Refused, match="can't"):
+        client.complete([])
+    client, _ = chat((200, {"error": "nope"}))
+    with pytest.raises(TranslationError, match="no choices"):
+        client.complete([])
+
+
+def test_thinking_out_loud_is_removed():
+    assert strip_reasoning("<think>hmm\n</think>\nHello") == "Hello"
+    assert strip_reasoning("hmm</think>Hello") == "Hello"
+
+
+def test_a_program_that_is_not_running_is_named(server):
+    url = server.url
+    server.close()
+
+    with pytest.raises(TranslationError, match="check that it is running"):
+        ChatClient(f"{url}/v1", "m").complete([])
+
+
+def test_model_names_are_listed(server):
+    server.routes["/v1/models"] = lambda request: request.reply(200, b'{"data": [{"id": "a"}, {"id": "b"}, {}]}')
+
+    assert list_models(f"{server.url}/v1/", "key") == ["a", "b"]
+    assert server.requests[0][2]["Authorization"] == "Bearer key"
+
+
+# -- DeepL -----------------------------------------------------------------
+
+
+def test_deepl_gets_batches_and_the_scene(monkeypatch):
+    sent = []
+
+    def post(url, body, *, headers=None, timeout=None):
+        sent.append((url, body, headers))
+        return {"translations": [{"text": f"<{text}>"} for text in body["text"]]}
+
+    monkeypatch.setattr(providers.download, "post_json", post)
+    provider = DeepLProvider("secret:fx")
+    result = provider.translate([f"行{i}" for i in range(45)], languages.get("pt-BR"))
+
+    assert result[44] == "<行44>"
+    assert [len(body["text"]) for _, body, _ in sent] == [40, 5]
+    url, body, headers = sent[1]
+    assert url == "https://api-free.deepl.com/v2/translate"
+    assert (body["source_lang"], body["target_lang"]) == ("JA", "PT-BR")
+    assert "行39" in body["context"]
+    assert headers["Authorization"] == "DeepL-Auth-Key secret:fx"
+
+
+def _http_error(code, body=b"{}"):
+    return urllib.error.HTTPError("https://api.deepl.com", code, "x", {}, io.BytesIO(body))
+
+
+def test_deepl_plans_without_instructions_still_work(monkeypatch):
+    sent = []
+
+    def post(url, body, **_):
+        sent.append(dict(body))
+        if "custom_instructions" in body:
+            raise _http_error(400)
+        return {"translations": [{"text": "ok"}]}
+
+    monkeypatch.setattr(providers.download, "post_json", post)
+
+    assert DeepLProvider("k").translate(["行"], EN) == ["ok"]
+    assert "custom_instructions" not in sent[-1]
+
+
+def test_deepl_says_what_is_wrong(monkeypatch):
+    with pytest.raises(TranslationError, match="key is required"):
+        DeepLProvider("").translate(["行"], EN)
+    assert DeepLProvider("k").translate(["", " "], EN) == ["", ""]
+
+    def quota(*_args, **_kw):
+        raise _http_error(456)
+
+    monkeypatch.setattr(providers.download, "post_json", quota)
+    with pytest.raises(TranslationError, match="DeepL"):
+        DeepLProvider("k").translate(["行"], EN)
+
+
+def test_a_short_loss_of_the_connection_is_waited_out(monkeypatch):
+    monkeypatch.setattr(providers, "pause", lambda seconds, is_cancelled: None)
+    troubles = [urllib.error.URLError("gone"), ConnectionResetError(), TimeoutError()]
+
+    def post(*_args, **_kw):
+        if troubles:
+            raise troubles.pop()
+        return {"translations": [{"text": "ok"}]}
+
+    monkeypatch.setattr(providers.download, "post_json", post)
+    assert DeepLProvider("k").translate(["行"], EN) == ["ok"]
+    troubles += [urllib.error.URLError("gone")] * 4
+    with pytest.raises(TranslationError, match="Could not reach the server"):
+        DeepLProvider("k").translate(["行"], EN)
+
+
+# -- the translator on this computer ---------------------------------------
+
+
+class FakeServer:
+    base_url, key, device, running = "http://127.0.0.1:1/v1", "k", "the CPU", True
+
+    def stop(self):
+        self.running = False
+
+
+def _local(monkeypatch, answer, **options):
+    client = FakeChat(answer)
+    monkeypatch.setattr(providers, "ChatClient", lambda *a, **k: client)
+    provider = LocalProvider("server", "model", **options)
+    provider._server = FakeServer()
+    return provider, client
+
+
+def test_the_light_model_gets_one_line_at_a_time_with_its_past(monkeypatch):
+    provider, client = _local(monkeypatch, lambda _body, content: "OK" if "二" in content.rsplit("\n", 1)[-1] else "First")
+    context = Context(glossary=(("一", "Ichi"),))
+
+    assert provider.translate(["一", "二"], EN, context=context) == ["First", "OK"]
+    assert "一 translates to Ichi" in client.requests[0]
+    assert "一 → First" in client.requests[1]
+    assert client.requests[1].endswith("[Source Text]\n二")
+
+
+def test_an_unusable_line_is_tried_again_without_its_past(monkeypatch):
+    provider, client = _local(monkeypatch, lambda _body, content: "ひらがなのまま" if "Background" in content else "Plain")
+    context = Context(before=(("前", "Before"),))
+
+    assert provider.translate(["二"], EN, context=context) == ["Plain"]
+    assert len(client.requests) == 2
+
+
+def test_a_crash_in_the_middle_costs_a_restart_and_not_the_file(monkeypatch):
+    provider, _ = _local(monkeypatch, lambda _body, _content: "")
+    ways = ["without checkpoints", "CPU"]
+
+    def answer(_body, _content):
+        if ways:  # the driver takes the server down with it
+            provider._server.running = False
+            raise TranslationError("No answer")
+        return "OK"
+
+    def restart(_is_cancelled):
+        provider._server.running = bool(ways and ways.pop(0))
+        return provider._server.running
+
+    monkeypatch.setattr(providers, "ChatClient", lambda *a, **k: FakeChat(answer))
+    provider._server.restart = restart
+    assert provider.translate(["一", "二"], EN) == ["OK", "OK"]
+
+    provider._server.running, ways[:] = False, []
+    provider._server.start = lambda _is_cancelled: ways.append("dies again")
+    with pytest.raises(TranslationError, match="No answer"):
+        provider._server.restart = lambda _is_cancelled: False
+        provider.translate(["一"], EN)
+
+
+def test_the_large_model_reads_the_whole_scene(monkeypatch):
+    provider, client = _local(monkeypatch, lambda body, _system: "Alone" if body is None else json.dumps({"lines": [{"id": 1, "text": "One"}, {"id": 3, "text": "Three"}]}), scene=12)
+
+    assert provider.translate(["一", "二", "三"], EN) == ["One", "Alone", "Three"]
+    assert len(client.requests) == 2
+
+
+# -- which translators are there -------------------------------------------
+
+
+def _config(**fields) -> AppConfig:
     cfg = AppConfig()
-
-    engines = {engine.key: engine for engine in available_engines(cfg)}
-
-    assert set(engines) == {OFFLINE, DEEPL, OPENAI}
-    assert not engines[OFFLINE].ready
-    assert "Components" in engines[OFFLINE].reason
-    assert not engines[DEEPL].ready
-
-    cfg.translation.deepl_api_key = "key"
-    engines = {engine.key: engine for engine in available_engines(cfg)}
-    assert engines[DEEPL].ready
+    for name, value in fields.items():
+        setattr(cfg.translation, name, value)
+    return cfg
 
 
-def test_is_translation_available_follows_the_engines(monkeypatch):
-    monkeypatch.setattr("jp2subs.translation.engine.manager.has_translation_model", lambda: False)
-    cfg = AppConfig()
-    cfg.translation.openai_base_url = ""
+def test_a_service_without_its_key_is_not_ready():
+    # Version 2 called it ready and failed after the transcription.
+    engines = {item.key: item for item in available_engines(_config())}
+    assert set(engines) == {LOCAL, OPENAI, DEEPL}
+    assert not any(item.ready for item in engines.values())
+    assert "key" in engines[OPENAI].reason
 
-    ok, reason = is_translation_available(cfg)
-    assert ok is False
-    assert reason
-
-    monkeypatch.setattr("jp2subs.translation.engine.manager.has_translation_model", lambda: True)
-    ok, _ = is_translation_available(cfg)
-    assert ok is True
-
-
-def test_build_provider_selects_by_name(monkeypatch):
-    cfg = AppConfig()
-    cfg.translation.deepl_api_key = "abc:fx"
-    cfg.translation.openai_base_url = "http://localhost:1234/v1"
-
-    assert isinstance(build_provider(DEEPL, cfg), DeepLProvider)
-    assert isinstance(build_provider(OPENAI, cfg), OpenAICompatibleProvider)
+    keystore.put("openai", "sk-1")
+    keystore.put("deepl", "k")
+    engines = {item.key: item for item in available_engines(_config())}
+    assert engines[OPENAI].ready and engines[DEEPL].ready
 
 
-def test_build_provider_explains_a_missing_offline_model(monkeypatch):
-    monkeypatch.setattr("jp2subs.translation.engine.manager.translation_model_path", lambda: None)
+def test_a_program_on_this_computer_needs_a_model_but_no_key():
+    engines = {item.key: item for item in available_engines(_config(preset="ollama"))}
+    assert "Choose a model" in engines[OPENAI].reason
+    engines = {item.key: item for item in available_engines(_config(preset="ollama", model="gemma"))}
+    assert engines[OPENAI].ready
 
-    with pytest.raises(RuntimeError, match="not installed"):
-        build_provider(OFFLINE, AppConfig())
+
+def test_the_local_translator_needs_engine_and_model(manager, install, windows):
+    assert "engine" in available_engines(_config())[0].reason
+    install("engine:ggml")
+    assert "AI translator" in available_engines(_config())[0].reason
+    install("translate:hy-mt3-1.8b")
+    assert available_engines(_config())[0].ready
+
+    provider = build_provider(LOCAL, _config())
+    assert isinstance(provider, LocalProvider) and provider.scene == 1
+    install("translate:hy-mt3-7b")
+    assert build_provider(LOCAL, _config(local_model="translate:hy-mt3-7b")).scene == 12
+
+
+def test_where_there_is_no_engine_the_way_out_is_named(monkeypatch):
+    monkeypatch.setattr(engine.catalog, "can_run", lambda kind: False)
+    [local] = [item for item in available_engines() if item.key == LOCAL]
+
+    assert not local.ready and "Ollama" in local.reason
+
+
+def test_a_service_is_built_from_its_preset():
+    keystore.put("openai", "sk-1")
+    provider = build_provider(OPENAI, _config())
+
+    assert isinstance(provider, OpenAICompatibleProvider)
+    assert provider.endpoint == "https://api.openai.com/v1/chat/completions"
+    assert provider.client.model == presets.get("openai").model
+    assert provider.client.api_key == "sk-1"
+
+    provider = build_provider(OPENAI, _config(preset="custom", base_url="http://localhost:9/v1/", model="x"))
+    assert provider.endpoint == "http://localhost:9/v1/chat/completions"
+
+
+def test_what_cannot_be_built_is_explained():
+    with pytest.raises(TranslationError, match="not installed"):
+        build_provider(LOCAL, _config())
+    with pytest.raises(TranslationError, match="NLLB translator is not installed"):
+        build_provider(OFFLINE, _config())
+    with pytest.raises(TranslationError, match="Unknown translation engine"):
+        build_provider("babelfish", _config())
+
+
+def test_the_settings_test_translates_one_line(monkeypatch):
+    provider = Echo()
+    monkeypatch.setattr(engine, "build_provider", lambda *a, **k: provider)
+    save_config(AppConfig())
+
+    assert engine.try_out(DEEPL, _config(target_languages=["pt-BR"])).startswith("pt-BR:")
+    assert provider.closed == 1
+
+
+@pytest.mark.parametrize("preset", presets.PRESETS, ids=lambda item: item.key)
+def test_presets_make_sense(preset):
+    assert presets.for_url(preset.base_url).key == preset.key
+    assert preset.needs_key == (not preset.is_local and preset.key != presets.CUSTOM)
+    assert bool(preset.model) == preset.needs_key
+    assert preset.base_url == "" or preset.base_url.startswith(("https://", "http://localhost"))

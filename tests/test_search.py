@@ -1,5 +1,3 @@
-import pytest
-
 from jp2subs.runtime import search
 
 
@@ -34,6 +32,17 @@ def test_search_keeps_only_loadable_repositories(monkeypatch):
     assert results[0].is_loadable
     assert results[0].downloads == 500
     assert results[0].last_modified == "2026-01-02"
+
+
+def test_ggml_models_are_found_and_can_be_asked_for_alone(monkeypatch, windows):
+    found = [
+        _payload("owner/whisper-ja-ggml", ["ggml-ja-q5_0.bin", "README.md"]),
+        _payload("owner/whisper-ja-ct2", CT2_FILES),
+    ]
+    monkeypatch.setattr(search, "fetch_json", lambda _url: found)
+
+    assert [item.engine for item in search.search_models("ja", with_sizes=False)] == ["ggml", "ct2"]
+    assert [item.repo_id for item in search.search_models("ja", with_sizes=False, engine="ggml")] == ["owner/whisper-ja-ggml"]
 
 
 def test_search_respects_the_limit(monkeypatch):

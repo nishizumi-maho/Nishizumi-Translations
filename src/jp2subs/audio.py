@@ -1,28 +1,134 @@
 """Media ingestion helpers for jp2subs."""
 from __future__ import annotations
-import shutil
+
+import json
 import subprocess
+import tempfile
+import wave
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
 
 from rich.console import Console
 
+from . import process
 from .config import resolve_media_tool
 from .io import ensure_workdir
 from .progress import ProgressEvent, stage_percent
 
-console = Console()
+console = Console(soft_wrap=True)
 
-SUPPORTED_AUDIO = {"flac", "mp3", "wav", "m4a", "mka"}
-SUPPORTED_VIDEO = {"mp4", "mkv", "webm", "mov", "avi"}
+SUPPORTED_AUDIO = {"flac", "mp3", "wav", "m4a", "mka", "aac", "ogg", "oga", "opus", "wma", "ac3", "aiff"}
+SUPPORTED_VIDEO = {
+    "mp4", "mkv", "webm", "mov", "avi", "m4v", "ts", "m2ts", "mts", "wmv", "flv", "mpg", "mpeg", "ogv", "3gp",
+}  # fmt: skip
+
+#: What both speech engines listen to. Anything richer is thrown away by Whisper.
+SAMPLE_RATE = 16000
+
+#: Fills the start and any holes with silence. A recording can begin its sound
+#: after the picture, or lose parts of it, and a WAV has no way to say so.
+IN_TIME_FILTER = "aresample=async=1:first_pts=0"
+
+#: Lifts quiet voices without touching the balance between speakers much. The
+#: gain ceiling is deliberately low: amplified room tone is where Whisper
+#: starts inventing text.
+LEVEL_FILTER = "highpass=f=80,dynaudnorm=f=250:g=15:p=0.9:m=5"
+
+_JAPANESE = {"ja", "jpn", "jp", "japanese"}
+
+
+@dataclass(frozen=True)
+class AudioTrack:
+    """One audio stream of a media file."""
+
+    #: Position among the audio streams, as ffmpeg's ``0:a:N`` counts them.
+    index: int
+    codec: str = ""
+    language: str = ""
+    title: str = ""
+    default: bool = False
+
+    @property
+    def is_japanese(self) -> bool:
+        return self.language.lower() in _JAPANESE or "japanese" in self.title.lower() or "日本語" in self.title
+
+    @property
+    def label(self) -> str:
+        parts = [part for part in (self.language, self.title, self.codec) if part]
+        return f"Track {self.index + 1}" + (f" ({', '.join(parts)})" if parts else "")
 
 
 def is_audio(path: Path) -> bool:
-    return path.suffix.lower().lstrip(".") in SUPPORTED_AUDIO
+    return Path(path).suffix.lower().lstrip(".") in SUPPORTED_AUDIO
 
 
 def is_video(path: Path) -> bool:
-    return path.suffix.lower().lstrip(".") in SUPPORTED_VIDEO
+    return Path(path).suffix.lower().lstrip(".") in SUPPORTED_VIDEO
+
+
+def is_supported(path: Path) -> bool:
+    return is_audio(path) or is_video(path)
+
+
+def file_filter(label: str = "Media files", suffixes: set[str] | None = None) -> str:
+    """Pattern for a Qt file dialog, built from the formats above."""
+
+    chosen = sorted(suffixes or SUPPORTED_AUDIO | SUPPORTED_VIDEO)
+    return f"{label} ({' '.join(f'*.{suffix}' for suffix in chosen)});;All files (*)"
+
+
+def audio_tracks(path: str | Path) -> list[AudioTrack]:
+    """The audio streams of a file, or an empty list when ffprobe cannot say."""
+
+    command = [
+        resolve_media_tool("ffprobe"),
+        "-v",
+        "error",
+        "-select_streams",
+        "a",
+        "-show_entries",
+        "stream=codec_name:stream_tags=language,title:stream_disposition=default",
+        "-of",
+        "json",
+        str(path),
+    ]
+    try:
+        data = json.loads(process.run(command, timeout=60).stdout or "{}")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
+    tracks = []
+    for index, stream in enumerate(data.get("streams") or []):
+        tags = {str(k).lower(): str(v) for k, v in (stream.get("tags") or {}).items()}
+        tracks.append(
+            AudioTrack(
+                index=index,
+                codec=str(stream.get("codec_name") or ""),
+                language=tags.get("language", "").replace("und", ""),
+                title=tags.get("title", ""),
+                default=bool((stream.get("disposition") or {}).get("default")),
+            )
+        )
+    return tracks
+
+
+def pick_track(tracks: list[AudioTrack]) -> AudioTrack | None:
+    """The track to transcribe: the Japanese one, then the default, then the first.
+
+    Dual-audio releases often put the dub first, and transcribing that as
+    Japanese gives pages of confident nonsense.
+    """
+
+    if not tracks:
+        return None
+    japanese = [track for track in tracks if track.is_japanese]
+    # A commentary track is tagged Japanese too; prefer one that is not.
+    dialogue = [track for track in japanese if "comment" not in track.title.lower()]
+    for group in (dialogue, japanese, [track for track in tracks if track.default], tracks):
+        if group:
+            return group[0]
+    return None  # pragma: no cover - the last group is never empty
 
 
 def ingest_media(
@@ -30,85 +136,125 @@ def ingest_media(
     workdir: str | Path,
     mono: bool = False,
     *,
+    name: str = "audio.wav",
+    track: int | None = None,
+    level: bool = False,
     on_progress: Callable[[ProgressEvent], None] | None = None,
-    register_subprocess: Callable[[subprocess.Popen], None] | None = None,
+    on_log: Callable[[str], None] | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
 ) -> Path:
-    """Copy or extract audio into the working directory.
+    """Decode the speech track of a file into the working directory.
 
-    Returns the path to the extracted audio file (FLAC 48kHz).
+    Returns a 16 kHz mono WAV, which is exactly what Whisper hears whatever it
+    is given. ``mono`` is accepted for older scripts and has no effect.
     """
 
-    ensure_workdir(workdir)
+    del mono
+    log = on_log or (lambda line: console.log(line))
     if on_progress:
-        on_progress(ProgressEvent(stage="Ingest", percent=stage_percent("Ingest", 0), message="Extracting audio..."))
+        on_progress(ProgressEvent("Ingest", stage_percent("Ingest", 0), "Extracting audio..."))
     src = Path(input_path)
     if not src.exists():
         raise FileNotFoundError(f"Input {src} not found")
+    if not is_supported(src):
+        raise ValueError(f"Unsupported media type: {src.suffix or src.name}")
 
-    audio_out = Path(workdir) / "audio.flac"
+    ensure_workdir(workdir)
+    audio_out = Path(workdir) / name
 
-    if is_audio(src):
-        console.log(f"Copying audio to {audio_out}")
-        shutil.copy(src, audio_out)
-        if on_progress:
-            on_progress(ProgressEvent(stage="Ingest", percent=stage_percent("Ingest", 1), message="Ingest complete"))
-        return audio_out
+    stream = "0:a:0"
+    if track is not None:
+        stream = f"0:a:{track}"
+    else:
+        tracks = audio_tracks(src)
+        chosen = pick_track(tracks)
+        if chosen:
+            stream = f"0:a:{chosen.index}"
+            if len(tracks) > 1:
+                log(f"This file has {len(tracks)} audio tracks. Using {chosen.label}.")
 
-    if not is_video(src):
-        raise ValueError(f"Unsupported media type: {src.suffix}")
-
-    console.log("Extracting audio track with ffmpeg (FLAC 48kHz)...")
-    channels = "mono" if mono else "stereo"
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-i",
-        str(src),
-        "-vn",
-        "-acodec",
-        "flac",
-        "-ar",
-        "48000",
-        "-ac",
-        "1" if mono else "2",
-        str(audio_out),
-    ]
-    run_command(cmd, "ffmpeg audio extraction", register_subprocess=register_subprocess)
-    console.log(f"Audio extracted to {audio_out} ({channels})")
+    decode(src, audio_out, stream=stream, level=level, is_cancelled=is_cancelled)
     if on_progress:
-        on_progress(ProgressEvent(stage="Ingest", percent=stage_percent("Ingest", 1), message="Ingest complete"))
+        on_progress(ProgressEvent("Ingest", stage_percent("Ingest", 1), "Audio ready"))
     return audio_out
+
+
+def decode(
+    source: Path,
+    target: Path,
+    *,
+    stream: str = "0:a:0",
+    level: bool = False,
+    is_cancelled: Callable[[], bool] | None = None,
+) -> Path:
+    """Write one audio stream as 16 kHz mono PCM."""
+
+    if target.exists() and target.samefile(source):
+        raise ValueError(f"The extracted sound would replace {source.name} itself. Choose another folder.")
+    command = ["ffmpeg", "-hide_banner", "-nostdin", "-y", "-i", str(source), "-map", stream, "-vn", "-sn"]
+    command += ["-af", ",".join([IN_TIME_FILTER, *([LEVEL_FILTER] if level else [])])]
+    command += ["-ac", "1", "-ar", str(SAMPLE_RATE), "-c:a", "pcm_s16le", str(target)]
+    run_command(command, "ffmpeg audio extraction", is_cancelled=is_cancelled)
+    if not target.exists() or target.stat().st_size <= 44:  # 44 bytes is an empty WAV
+        raise RuntimeError(f"{source.name} has no audio that can be read.")
+    return target
+
+
+@contextmanager
+def prepared_wav(
+    path: Path, *, is_cancelled: Callable[[], bool] | None = None
+) -> Iterator[Path]:
+    """*path* itself when it is already 16 kHz mono PCM, otherwise a decoded copy."""
+
+    if _is_prepared(path):
+        yield path
+        return
+    with tempfile.TemporaryDirectory(prefix="jp2subs-") as folder:
+        yield decode(path, Path(folder) / "audio.wav", is_cancelled=is_cancelled)
+
+
+def _is_prepared(path: Path) -> bool:
+    try:
+        with wave.open(str(path), "rb") as handle:
+            return (handle.getframerate(), handle.getnchannels(), handle.getsampwidth()) == (SAMPLE_RATE, 1, 2)
+    except (OSError, EOFError, wave.Error):
+        return False
 
 
 def run_command(
     cmd: list[str],
     title: str,
     *,
-    register_subprocess: Callable[[subprocess.Popen], None] | None = None,
+    on_seconds: Callable[[float], None] | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
+    cwd: Path | None = None,
 ) -> None:
-    """Run a subprocess and raise on failure."""
+    """Run ffmpeg and raise with its own explanation when it fails.
 
-    resolved_cmd = [resolve_media_tool(cmd[0]), *cmd[1:]] if cmd else cmd
+    With ``on_seconds`` ffmpeg reports how much of the output is written, which
+    is what a progress bar for a long burn-in needs.
+    """
+
+    resolved = [resolve_media_tool(cmd[0]), *cmd[1:]] if cmd else cmd
+    if on_seconds and resolved:
+        resolved = [resolved[0], "-progress", "pipe:1", "-nostats", *resolved[1:]]
+
+    def on_line(line: str) -> None:
+        if on_seconds and line.startswith("out_time_us="):
+            value = line.partition("=")[2]
+            if value.lstrip("-").isdigit():
+                on_seconds(max(0.0, int(value) / 1_000_000))
+
     try:
-        proc = subprocess.Popen(resolved_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        if register_subprocess:
-            register_subprocess(proc)
-        stdout, stderr = proc.communicate()
-        if proc.returncode != 0:
-            detail = _summarize_process_output(stdout, stderr)
-            suffix = f"\n{detail}" if detail else ""
-            raise RuntimeError(f"{title} failed with exit code {proc.returncode}{suffix}")
+        code, output = process.stream(
+            resolved, on_line=on_line, is_cancelled=is_cancelled, cwd=cwd
+        )
     except FileNotFoundError as exc:
-        raise RuntimeError(f"{title} failed: binary not found (is it on PATH?)") from exc
-    except RuntimeError:
-        raise
-    except Exception as exc:  # pragma: no cover - unexpected
-        raise RuntimeError(f"{title} failed: {exc}") from exc
-
-
-def _summarize_process_output(stdout: str | None, stderr: str | None) -> str:
-    combined = "\n".join(part.strip() for part in [stderr, stdout] if part and part.strip())
-    if not combined:
-        return ""
-    lines = combined.splitlines()
-    return "\n".join(lines[-8:])
+        raise RuntimeError(
+            f"{title} failed: {Path(cmd[0]).name} was not found. Install FFmpeg on the Components page."
+        ) from exc
+    if code != 0:
+        detail = process.tail_of(
+            "\n".join(line for line in output.splitlines() if "=" not in line.split(" ", 1)[0])
+        )
+        raise RuntimeError(f"{title} failed with exit code {code}" + (f"\n{detail}" if detail else ""))

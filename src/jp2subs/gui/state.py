@@ -1,15 +1,18 @@
-"""Dataclasses describing GUI state and defaults."""
+"""What the pages pass around: settings and the jobs they start."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..config import AppConfig, DefaultsConfig, TranslationConfig, load_config, save_config
+from ..pipeline import JobResult, PipelineJob
+from ..video import BurnStyle, build_out_path, sidecar_targets
 
 __all__ = [
     "AppConfig",
     "DefaultsConfig",
     "FinalizeJob",
+    "JobResult",
     "PipelineJob",
     "TranslationConfig",
     "load_app_state",
@@ -18,50 +21,30 @@ __all__ = [
 
 
 @dataclass
-class PipelineJob:
-    source: Path | None = None
-    workdir: Path | None = None
-    generate_romaji: bool = False
-    fmt: str = "srt"
-    beam_size: int = 5
-    model_size: str = "large-v3-turbo"
-    vad: bool = True
-    mono: bool = False
-    device: str = "auto"
-    best_of: int | None = None
-    patience: float | None = None
-    length_penalty: float | None = None
-    word_timestamps: bool = True
-    threads: int | None = None
-    compute_type: str | None = None
-    extra_asr_args: dict | None = None
-    translate: bool = False
-    translate_engine: str = "offline"
-    target_languages: list[str] = field(default_factory=list)
-    bilingual: bool = False
-
-
-@dataclass
 class FinalizeJob:
+    """A video, its subtitles, and how to bring them together."""
+
     video: Path | None = None
-    subtitle: Path | None = None
+    #: The first one becomes the default track, or the one that is burned in.
+    subtitles: list[Path] = field(default_factory=list)
+    #: ``sidecar``, ``softcode`` or ``hardcode``.
     mode: str = "sidecar"
     out_dir: Path | None = None
     container: str = "mkv"
     codec: str = "libx264"
-    crf: int = 18
-    preset: str = "slow"
-    font: str | None = None
-    font_size: int = 36
-    bold: bool = False
-    italic: bool = False
-    outline: int = 2
-    shadow: int = 1
-    margin_v: int = 20
-    alignment: int = 2
-    primary_color: str = "&H00FFFFFF"
-    background_enabled: bool = False
-    background_color: str = "&H80000000"
+    quality: int = 18
+    preset: str = ""
+    #: Look of burned-in text. ``None`` keeps what the subtitle file says.
+    style: BurnStyle | None = None
+
+    def targets(self) -> list[Path]:
+        """The files this will write."""
+
+        if not self.video or not self.subtitles:
+            raise RuntimeError("Choose a video and a subtitle first.")
+        if self.mode == "sidecar":
+            return sidecar_targets(self.video, self.subtitles, self.out_dir)
+        return [build_out_path(self.video, self.subtitles[0], self.out_dir, True, None, self.container, self.mode)]
 
 
 def load_app_state() -> AppConfig:

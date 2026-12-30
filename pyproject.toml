@@ -1,32 +1,48 @@
 [build-system]
-requires = ["setuptools>=67", "wheel"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "jp2subs"
 dynamic = ["version"]
-description = "Transcribe, romanize and subtitle Japanese audio/video, with self-installing models and tools."
+description = "Japanese audio and video, turned into subtitles: speech recognition, translation, romaji and muxing."
+readme = "README.md"
 authors = [{name = "Open Source Contributors"}]
-license = {text = "MIT"}
-requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE", "THIRD-PARTY-NOTICES.md"]
+requires-python = ">=3.12"
 dependencies = [
-  "typer[all]>=0.12",
-  "pykakasi>=2.2.1",
-  "tqdm>=4.66",
-  "rich>=13.7",
-  "python-dateutil>=2.8",
+  "budoux>=0.11,<1",
+  "rich>=14",
+  "sudachidict-small>=20261015",
+  "sudachipy>=0.7,<0.8",
+  "tomli-w>=1.2",
+  "truststore>=0.10",
+  "typer>=0.29,<1",
 ]
+
 [project.optional-dependencies]
-llm = ["requests>=2.31"]
-asr = ["faster-whisper>=1.0"]
-gui = ["PySide6>=6.6"]
+asr = [
+  "ctranslate2>=4.9.4,<5",
+  "faster-whisper>=1.2.1,<2",
+  "tokenizers>=0.23",
+]
+# Qt 6.13 is expected to drop Windows 10.
+gui = ["PySide6-Essentials>=6.12.1,<6.13"]
+
+[dependency-groups]
+dev = ["pytest>=9.2", "ruff>=0.17.8,<0.18"]
+build = ["pyinstaller>=6.22.3,<7", "pyinstaller-hooks-contrib>=2026.11"]
 
 [project.urls]
 Homepage = "https://github.com/nishizumi-maho/Nishizumi-Translations"
 Issues = "https://github.com/nishizumi-maho/Nishizumi-Translations/issues"
+Changelog = "https://github.com/nishizumi-maho/Nishizumi-Translations/blob/main/CHANGELOG.md"
 
 [project.scripts]
 jp2subs = "jp2subs.cli:main"
+
+[project.gui-scripts]
 jp2subs-gui = "jp2subs.gui.main:launch"
 
 [tool.setuptools.dynamic]
@@ -38,3 +54,10 @@ version = {attr = "jp2subs.__version__"}
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+# Named one by one: ruff's defaults change from one release to the next.
+select = ["B", "DTZ003", "E4", "E7", "E9", "F", "I", "UP"]

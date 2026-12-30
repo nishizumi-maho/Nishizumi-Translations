@@ -1,7 +1,9 @@
-"""Subtitle translation: offline NLLB-200, DeepL, or any OpenAI-compatible endpoint."""
+"""Subtitle translation: on this computer, through an AI service, or with DeepL."""
 
+from .base import Cancelled, Context, Provider, TranslationError, parse_glossary
 from .engine import (
     DEEPL,
+    LOCAL,
     OFFLINE,
     OPENAI,
     EngineInfo,
@@ -11,33 +13,32 @@ from .engine import (
     translate_document,
 )
 from .languages import LANGUAGES, SOURCE, Language, deepl_supported, get, resolve_many
-from .providers import (
-    Cancelled,
-    DeepLProvider,
-    OfflineProvider,
-    OpenAICompatibleProvider,
-    Provider,
-    parse_numbered,
-)
+from .lines import parse_numbered
+from .providers import DeepLProvider, LocalProvider, OfflineProvider, OpenAICompatibleProvider
 
 __all__ = [
     "Cancelled",
+    "Context",
     "DEEPL",
     "DeepLProvider",
     "EngineInfo",
     "LANGUAGES",
+    "LOCAL",
     "Language",
+    "LocalProvider",
     "OFFLINE",
     "OPENAI",
     "OfflineProvider",
     "OpenAICompatibleProvider",
     "Provider",
     "SOURCE",
+    "TranslationError",
     "available_engines",
     "build_provider",
     "deepl_supported",
     "get",
     "is_translation_available",
+    "parse_glossary",
     "parse_numbered",
     "resolve_many",
     "translate_document",

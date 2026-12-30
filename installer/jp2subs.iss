@@ -1,8 +1,8 @@
 ; Inno Setup script for Nishizumi Translations.
 ;
 ; Build the app first, then compile this script:
-;   python build_executable.py --mode onedir --clean
-;   iscc /DMyAppVersion=2.1.0 installer\jp2subs.iss
+;   uv run --no-sync python build_executable.py --clean
+;   iscc /DMyAppVersion=3.0.0 installer\jp2subs.iss
 ;
 ; Installs per-user by default so updating never needs an admin prompt, which
 ; is what lets the in-app updater run the installer unattended.
@@ -53,7 +53,8 @@ UninstallDisplayIcon={app}\{#MyAppExeName}
 UninstallDisplayName={#MyAppName}
 Compression=lzma2/max
 SolidCompression=yes
-WizardStyle=modern
+; Follows the light or dark mode of Windows. Needs Inno Setup 6.6 or later.
+WizardStyle=modern dynamic windows11
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
@@ -68,6 +69,12 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional shortcuts:"
+
+[InstallDelete]
+; The libraries of the previous version. Installing over them would leave the
+; ones this version no longer uses, and mixed versions of the ones it does.
+Type: filesandordirs; Name: "{app}\_internal"
+Type: filesandordirs; Name: "{app}\licenses"
 
 [Files]
 Source: "{#MyBuildDir}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
@@ -86,10 +93,11 @@ Type: filesandordirs; Name: "{app}\__pycache__"
 
 [Code]
 // The program folder comes from the standard destination page; this extra page
-// picks where the downloaded models, FFmpeg and GPU libraries live, so a small
-// system drive never has to hold several gigabytes of speech models.
+// picks where the downloaded models, FFmpeg and the engine live, so a small
+// system drive never has to hold several gigabytes of models.
 var
   DataDirPage: TInputDirWizardPage;
+  ShownDataDir: String;
 
 function DefaultDataDir(): String;
 begin
@@ -99,6 +107,30 @@ end;
 function PointerFile(): String;
 begin
   Result := ExpandConstant('{userappdata}\jp2subs\data_location.json');
+end;
+
+// Undoes the escapes of a JSON string. False when it holds a \uXXXX, which is
+// how versions before 3.0 wrote letters outside ASCII and is not decoded here.
+function JsonUnescape(var Value: String): Boolean;
+var
+  Source: String;
+  I: Integer;
+begin
+  Source := Value;
+  Value := '';
+  Result := True;
+  I := 1;
+  while I <= Length(Source) do
+  begin
+    if (Source[I] = '\') and (I < Length(Source)) then
+    begin
+      I := I + 1;
+      if Source[I] = 'u' then
+        Result := False;
+    end;
+    Value := Value + Source[I];
+    I := I + 1;
+  end;
 end;
 
 // Reads the folder the app is using today. The app writes this same file when
@@ -128,29 +160,73 @@ begin
     if Position = 0 then
       Continue;
     Value := Trim(Copy(Line, 1, Position - 1));
-    StringChangeEx(Value, '\\', '\', True);
-    if Value <> '' then
+    if JsonUnescape(Value) and (Value <> '') then
       Result := Value;
     Exit;
   end;
+end;
+
+// Whether the folder holds anything that is neither in Known, as |a|b|, nor
+// named in Listed, the text of the app's list of what it installed.
+function HasStrangers(const Folder, Known, Listed: String): Boolean;
+var
+  Found: TFindRec;
+  Name: String;
+begin
+  Result := False;
+  if FindFirst(AddBackslash(Folder) + '*', Found) then
+  begin
+    try
+      repeat
+        Name := Lowercase(Found.Name);
+        // An unfinished download.
+        if Copy(Name, Length(Name) - 10, 11) = '.incomplete' then
+          Name := Copy(Name, 1, Length(Name) - 11);
+        if (Name <> '.') and (Name <> '..') and (Pos('|' + Name + '|', Known) = 0) and
+           (Pos('\' + Name + '"', Listed) = 0) then
+          Result := True;
+      until not FindNext(Found);
+    finally
+      FindClose(Found);
+    end;
+  end;
+end;
+
+// Whether a folder holds things that the app did not put there. Plenty of
+// programs keep a folder called "models", so what is in it counts as well.
+function HoldsOtherFiles(const Folder: String): Boolean;
+var
+  List: AnsiString;
+begin
+  if not LoadStringFromFile(AddBackslash(Folder) + 'components.json', List) then
+    List := '';
+  Result := HasStrangers(Folder, '|components.json|models|tools|cache|desktop.ini|', '') or
+    HasStrangers(AddBackslash(Folder) + 'models', '|ggml|translation|', Lowercase(String(List))) or
+    HasStrangers(AddBackslash(Folder) + 'tools', '|ffmpeg|engine|cuda|', '');
+end;
+
+// The same for a folder that is new to the app. Other programs have a folder
+// called "models" as well; the list next to it is what makes it ours.
+function BelongsToOthers(const Folder: String): Boolean;
+begin
+  Result := HoldsOtherFiles(Folder) or
+    (DirExists(AddBackslash(Folder) + 'models') and not FileExists(AddBackslash(Folder) + 'components.json'));
 end;
 
 procedure InitializeWizard;
 begin
   DataDirPage := CreateInputDirPage(wpSelectDir,
     'Select Model Folder',
-    'Where should the speech models and FFmpeg be stored?',
-    'Nishizumi Translations downloads several gigabytes of Whisper models on first run.' + #13#10 +
+    'Where should the models and FFmpeg be stored?',
+    'Nishizumi Translations downloads models of up to several gigabytes when it is first used.' + #13#10 +
     'Pick any drive with room to spare - it does not have to be the drive the program is installed on.' + #13#10 + #13#10 +
     'Click Next to continue.',
     False, '');
   DataDirPage.Add('');
-  DataDirPage.Values[0] := GetPreviousData('DataDir', ConfiguredDataDir());
-end;
-
-procedure RegisterPreviousData(PreviousDataKey: Integer);
-begin
-  SetPreviousData(PreviousDataKey, 'DataDir', DataDirPage.Values[0]);
+  // Not GetPreviousData: that is the folder picked when the program was first
+  // installed, and would undo a change made in the app since.
+  ShownDataDir := ConfiguredDataDir();
+  DataDirPage.Values[0] := ShownDataDir;
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
@@ -166,6 +242,22 @@ begin
       MsgBox('Choose a folder for the models and tools.', mbError, MB_OK);
       Result := False;
       Exit;
+    end;
+    // Left as it was. An unattended update must not stop here because the
+    // drive with the models is not plugged in today.
+    if CompareText(Chosen, ShownDataDir) = 0 then
+      Exit;
+    if BelongsToOthers(Chosen) then
+    begin
+      Chosen := AddBackslash(Chosen) + 'jp2subs';
+      if MsgBox('That folder already holds other files. Setup will use a new one inside it, ' +
+                'so that removing models later never touches them:' + #13#10 + #13#10 + Chosen,
+                mbConfirmation, MB_OKCANCEL) <> IDOK then
+      begin
+        Result := False;
+        Exit;
+      end;
+      DataDirPage.Values[0] := Chosen;
     end;
     // Creating it now surfaces a wrong drive letter here rather than halfway
     // through a 3 GB download.
@@ -188,8 +280,13 @@ end;
 procedure SaveDataLocation();
 var
   Chosen: String;
+  Lines: TArrayOfString;
 begin
   Chosen := Trim(DataDirPage.Values[0]);
+  // Nothing was changed, so neither is the file. An update must never lose the
+  // folder, least of all one this script could not read.
+  if CompareText(Chosen, ShownDataDir) = 0 then
+    Exit;
   // No pointer file means "use the standard per-user folder", so choosing the
   // default is recorded by removing any pointer an earlier run left behind.
   if CompareText(RemoveBackslashUnlessRoot(Chosen), RemoveBackslashUnlessRoot(DefaultDataDir())) = 0 then
@@ -198,8 +295,12 @@ begin
     Exit;
   end;
   ForceDirectories(ExpandConstant('{userappdata}\jp2subs'));
-  SaveStringToFile(PointerFile(),
-    '{' + #13#10 + '  "data_dir": "' + JsonEscape(Chosen) + '"' + #13#10 + '}' + #13#10, False);
+  // As UTF-8: SaveStringToFile would write Japanese letters as question marks.
+  SetArrayLength(Lines, 3);
+  Lines[0] := '{';
+  Lines[1] := '  "data_dir": "' + JsonEscape(Chosen) + '"';
+  Lines[2] := '}';
+  SaveStringsToUTF8File(PointerFile(), Lines, False);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -214,12 +315,17 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   DataDir: String;
 begin
-  if CurUninstallStep = usPostUninstall then
+  if (CurUninstallStep = usPostUninstall) and not UninstallSilent() then
   begin
     DataDir := ConfiguredDataDir();
-    if DirExists(DataDir) then
+    if DirExists(DataDir) and HoldsOtherFiles(DataDir) then
+      MsgBox('The downloaded models and FFmpeg are still in' + #13#10 + #13#10 + DataDir + #13#10 + #13#10 +
+             'That folder holds other files too, so nothing was deleted there. ' +
+             'Look through it and delete what you no longer need.',
+             mbInformation, MB_OK)
+    else if DirExists(DataDir) then
     begin
-      if MsgBox('Also delete the downloaded Whisper models and FFmpeg?' + #13#10 + #13#10 +
+      if MsgBox('Also delete the downloaded models and FFmpeg?' + #13#10 + #13#10 +
                 DataDir + #13#10 + #13#10 +
                 'Choose No to keep them for a future install.',
                 mbConfirmation, MB_YESNO) = IDYES then

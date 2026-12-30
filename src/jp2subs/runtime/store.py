@@ -16,8 +16,10 @@ import json
 import os
 import shutil
 import sys
+import time
+from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
-from typing import Callable
 
 ENV_DATA_DIR = "JP2SUBS_DATA_DIR"
 
@@ -27,9 +29,14 @@ LOCATION_FILE = "data_location.json"
 #: Reported while a relocation runs: bytes moved, bytes total, current file.
 MoveProgress = Callable[[int, int, str], None]
 
-#: Names that mark a folder as ours, so a relocation never adopts a folder
-#: full of somebody else's files.
-_OWN_MARKERS = ("components.json", "models", "tools", "cache")
+#: What the app creates in its folder: a list of what is installed, and these,
+#: with what goes into each. Speech models have names of their own.
+MANIFEST = "components.json"
+_FOLDERS: dict[str, frozenset[str]] = {
+    "models": frozenset({"ggml", "translation"}),
+    "tools": frozenset({"ffmpeg", "engine", "cuda"}),
+    "cache": frozenset({"asr", "updates"}),
+}
 
 
 def default_data_dir() -> Path:
@@ -69,14 +76,10 @@ def configured_data_dir() -> Path | None:
     """The saved custom folder, or ``None`` when the default is in use."""
 
     try:
-        raw = location_file().read_text(encoding="utf-8")
-    except OSError:
+        data = json.loads(location_file().read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):  # not there, edited by hand, or half-written
         return None
-    try:
-        data = json.loads(raw)
-    except json.JSONDecodeError:  # hand-edited or half-written file
-        return None
-    value = str((data or {}).get("data_dir") or "").strip()
+    value = str(data.get("data_dir") or "").strip() if isinstance(data, dict) else ""
     return Path(value).expanduser() if value else None
 
 
@@ -84,6 +87,19 @@ def data_dir() -> Path:
     """Root directory for everything jp2subs downloads."""
 
     return env_override() or configured_data_dir() or default_data_dir()
+
+
+def unreachable() -> str:
+    """Why nothing in the folder can be used right now. Empty when it can.
+
+    Without its external disk or network drive the app looks as if nothing had
+    ever been installed, and would offer to download it all again.
+    """
+
+    folder = data_dir()
+    if not folder.anchor or Path(folder.anchor).exists():
+        return ""
+    return f"Your models are in {folder}, and that drive is not connected. Plug it in, or choose another folder."
 
 
 def is_custom_location() -> bool:
@@ -103,10 +119,59 @@ def cache_dir() -> Path:
 
 
 def manifest_path() -> Path:
-    return data_dir() / "components.json"
+    return data_dir() / MANIFEST
+
+
+def _load_manifest(folder: Path) -> dict[str, dict] | None:
+    try:
+        data = json.loads((folder / MANIFEST).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    # Other programs have a components.json too, with text at the top level.
+    ours = isinstance(data, dict) and all(isinstance(entry, dict) for entry in data.values())
+    return data if ours else None
+
+
+def read_manifest(folder: Path | None = None) -> dict[str, dict]:
+    """What is recorded as installed there. Empty when nothing readable is."""
+
+    return _load_manifest(folder or data_dir()) or {}
+
+
+def write_manifest(entries: dict[str, dict], folder: Path | None = None) -> None:
+    target = (folder or data_dir()) / MANIFEST
+    temporary = target.with_name(target.name + ".tmp")
+    temporary.write_text(json.dumps(entries, indent=2, sort_keys=True), encoding="utf-8")
+    os.replace(temporary, target)
+
+
+def own_folders(root: Path) -> list[Path]:
+    """What the app itself put into *root*. Nothing else in there is ever moved, counted or deleted.
+
+    People do point it at a folder they use for other things too, and "models"
+    is what plenty of programs call theirs.
+    """
+
+    from . import catalog
+
+    speech = {Path(str(entry.get("path") or "")).name for entry in read_manifest(root).values()}
+    speech |= {item.model_alias for item in (*catalog.models(), *catalog.retired_models())}
+    found: list[Path] = []
+    for name, known in _FOLDERS.items():
+        folder = root / name
+        if folder.is_dir():
+            wanted = known | speech if name == "models" else known
+            found += [
+                item for item in folder.iterdir()
+                if item.name.removesuffix(".incomplete").removesuffix(".old") in wanted
+            ]  # fmt: skip
+    return found
 
 
 def ensure_dirs() -> None:
+    problem = unreachable()
+    if problem:
+        raise OSError(problem)
     for path in (data_dir(), models_dir(), tools_dir(), cache_dir()):
         path.mkdir(parents=True, exist_ok=True)
 
@@ -115,17 +180,20 @@ def ensure_dirs() -> None:
 
 
 def looks_like_data_dir(path: Path) -> bool:
-    """True when *path* is empty or already holds a jp2subs component tree."""
+    """True when *path* is empty or was already used by this app.
+
+    A folder that merely has "models" in it is not enough. Plenty of programs
+    keep one, and removing components must never reach their files.
+    """
 
     path = Path(path)
     if not path.exists():
         return True
     if not path.is_dir():
         return False
-    entries = list(path.iterdir())
-    if not entries:
+    if _load_manifest(path) is not None:
         return True
-    return any((path / marker).exists() for marker in _OWN_MARKERS)
+    return all(entry.name in _FOLDERS and not _has_files(entry) for entry in path.iterdir())
 
 
 def validate_location(path: str | Path) -> str:
@@ -148,17 +216,16 @@ def validate_location(path: str | Path) -> str:
     # Nesting is checked first: it is the more useful complaint when a folder
     # is both a parent of the current one and full of unrelated files.
     current = data_dir()
-    if target != current:
+    if not _same_place(current, target):
         if _is_within(target, current):
             return "That folder is inside the current one. Pick a folder outside it."
         if _is_within(current, target):
             return "That folder contains the current one. Pick a separate folder."
-
-    if not looks_like_data_dir(target):
-        return (
-            f"{target} already holds other files. Pick an empty folder — "
-            f"{target / 'jp2subs'} works — so removing components never touches them."
-        )
+        if not looks_like_data_dir(target):
+            return (
+                f"{target} already holds other files. Pick an empty folder — "
+                f"{target / 'jp2subs'} works — so removing components never touches them."
+            )
 
     probe = target
     while not probe.exists() and probe.parent != probe:
@@ -186,72 +253,122 @@ def set_data_dir(
         raise ValueError(problem)
 
     current = data_dir()
-    if move_existing and current != target:
-        move_data(current, target, on_progress=on_progress)
+    moving = move_existing and not _same_place(current, target)
+    clear = _bring_over(current, target, on_progress) if moving else None
 
     pointer = location_file()
     if target == default_data_dir():
         pointer.unlink(missing_ok=True)
     else:
         pointer.parent.mkdir(parents=True, exist_ok=True)
-        pointer.write_text(
-            json.dumps({"data_dir": str(target)}, indent=2) + "\n", encoding="utf-8"
-        )
+        # The installer reads this file as well. The mark at the start is how it
+        # knows a folder such as D:\モデル is not written in the system code page.
+        text = json.dumps({"data_dir": str(target)}, indent=2, ensure_ascii=False) + "\n"
+        pointer.write_text(text, encoding="utf-8-sig")
 
     ensure_dirs()
+    if clear:
+        clear()
     return target
 
 
-def move_data(source: str | Path, target: str | Path, *, on_progress: MoveProgress | None = None) -> None:
-    """Move every downloaded file from *source* into *target*.
+def _bring_over(source: Path, target: Path, on_progress: MoveProgress | None) -> Callable[[], None]:
+    """Make everything the app has in *source* available in *target*.
 
-    A rename is tried first, which is instant when both folders sit on the same
-    drive. Across drives the files go one at a time so the caller can show
-    progress; an interrupted move can simply be run again, since files already
-    copied are overwritten rather than duplicated.
+    On the same drive folders are renamed. Across drives the files are copied
+    one at a time so the caller can show progress, and an interrupted copy
+    continues where it stopped.
+
+    Nothing is deleted yet. A file held open by another program or a drive that
+    fills up must leave a folder that still works. The function returned clears
+    *source*, for when the new folder is in use.
     """
 
-    source = Path(source)
-    target = Path(target)
-    if source == target:
-        return
-    if not source.exists():
-        target.mkdir(parents=True, exist_ok=True)
-        return
-
-    if _is_empty(target):
-        try:
-            if target.exists():
-                target.rmdir()
-            target.parent.mkdir(parents=True, exist_ok=True)
-            source.rename(target)
-        except OSError:
-            pass  # different volume, or something has a file open: copy instead
-        else:
-            _report(on_progress, 1, 1, "")
-            return
-
-    files = [item for item in source.rglob("*") if item.is_file()]
-    total = sum(_size_of(item) for item in files)
-    moved = 0
     target.mkdir(parents=True, exist_ok=True)
+    # First, so that a folder filled only halfway is still known to be ours.
+    manifest = {**read_manifest(target), **read_manifest(source)}
+    if manifest:
+        write_manifest(manifest, target)
 
-    for item in files:
-        relative = item.relative_to(source)
-        destination = target / relative
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        if destination.exists():
-            destination.unlink()
-        size = _size_of(item)
-        shutil.move(str(item), str(destination))
-        moved += size
-        _report(on_progress, moved, total, str(relative))
+    folders = own_folders(source)
+    renamed: list[tuple[Path, Path]] = []
+    files: list[Path] = []
+    try:
+        for folder in folders:
+            place = target / folder.relative_to(source)
+            if not place.exists():
+                place.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    folder.rename(place)
+                    renamed.append((folder, place))
+                    continue
+                except OSError:
+                    pass  # different volume, or something has a file open: copy instead
+            files += [item for item in folder.rglob("*") if item.is_file()]
 
-    shutil.rmtree(source, ignore_errors=True)
+        total = sum(_size_of(item) for item in files)
+        needed = total - sum(_size_of(target / item.relative_to(source)) for item in files)
+        free = free_space(target)
+        if files and free and free < needed * 1.01:
+            raise ValueError(f"Moving needs {human_size(needed)}, but only {human_size(free)} is free on that drive.")
+        copied = 0
+        for item in files:
+            relative = item.relative_to(source)
+            _copy(item, target / relative)
+            copied += _size_of(item)
+            _report(on_progress, copied, total, str(relative))
+    except BaseException:
+        for folder, place in renamed:
+            with suppress(OSError):
+                place.rename(folder)
+        raise
+    if not files:
+        _report(on_progress, 1, 1, "")
+
+    def clear() -> None:
+        for item in files:
+            with suppress(OSError):  # still in use; it stays behind and does no harm
+                item.unlink()
+        with suppress(OSError):
+            (source / MANIFEST).unlink()
+        for folder in folders:
+            _remove_empty(folder)
+        for folder in (*(source / name for name in _FOLDERS), source):
+            with suppress(OSError):  # it holds something else as well, or was never made
+                folder.rmdir()
+
+    return clear
 
 
-def _is_empty(path: Path) -> bool:
-    return not path.exists() or (path.is_dir() and not any(path.iterdir()))
+def _same_place(left: Path, right: Path) -> bool:
+    """Whether two paths lead to one folder, as a link or a second drive letter can make them."""
+
+    try:
+        return left.samefile(right)
+    except OSError:  # one of them is not there yet
+        return left.resolve() == right.resolve()
+
+
+def _copy(source: Path, target: Path) -> None:
+    """Copy a file, unless an earlier attempt already did."""
+
+    if target.is_file():
+        here, there = source.stat(), target.stat()
+        if here.st_size == there.st_size and abs(here.st_mtime - there.st_mtime) < 2:
+            return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    partial = target.with_name(target.name + ".moving")
+    shutil.copy2(source, partial)
+    os.replace(partial, target)
+
+
+def _remove_empty(root: Path) -> None:
+    """Remove a folder tree that holds no files. Anything with a file in it stays."""
+
+    folders = [item for item in root.rglob("*") if item.is_dir()] if root.is_dir() else []
+    for folder in [*sorted(folders, reverse=True), root]:  # the deepest first
+        with suppress(OSError):
+            folder.rmdir()
 
 
 def _is_within(path: Path, parent: Path) -> bool:
@@ -294,6 +411,16 @@ def dir_size(path: Path) -> int:
     return total
 
 
+def used_space(folder: Path | None = None) -> int:
+    """Bytes taken by downloads, leaving out whatever else is in that folder."""
+
+    return sum(dir_size(item) for item in own_folders(folder or data_dir()))
+
+
+def _has_files(path: Path) -> bool:
+    return path.is_file() or any(item.is_file() for item in path.rglob("*"))
+
+
 def free_space(path: Path | None = None) -> int:
     """Bytes available on the volume holding ``path`` (defaults to the data dir)."""
 
@@ -322,12 +449,18 @@ def human_size(num_bytes: float | None) -> str:
 
 
 def remove_path(path: Path) -> None:
-    """Delete a file or directory tree, tolerating partial failures."""
+    """Delete a file or directory tree. An OSError names what is left when something is in use."""
 
     path = Path(path)
-    if not path.exists():
-        return
-    if path.is_file():
-        path.unlink()
-        return
-    shutil.rmtree(path, ignore_errors=True)
+    for attempt in range(4):
+        if attempt:  # a virus scanner lets go after a moment
+            time.sleep(0.1 * 2**attempt)
+        if path.is_file():
+            with suppress(OSError):
+                path.unlink()
+        else:
+            shutil.rmtree(path, ignore_errors=True)
+        if not path.exists():
+            return
+    left = next((item for item in path.rglob("*") if item.is_file()), path)
+    raise OSError(f"{left} could not be deleted. Another program, or this one, is using it.")

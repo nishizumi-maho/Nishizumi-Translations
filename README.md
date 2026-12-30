@@ -1,286 +1,196 @@
 # Nishizumi Translations
 
-Turn Japanese audio and video into transcripts and subtitle files. Drop a file in, pick a model, get `srt`/`vtt`/`ass` out — optionally translated into another language — then attach, embed or burn the result into your video.
+Turns Japanese audio and video into subtitles. Drop a file in and get `srt`, `vtt` or `ass` out, in Japanese and, if you like, in romaji and thirty other languages. Then put the result next to your video, inside it, or into the picture.
 
-**There is nothing to install by hand.** The app downloads and installs its own Whisper models, its own FFmpeg, and (optionally) the NVIDIA GPU libraries. You choose what you want — and which drive it all goes on — from the **Components** page, and it handles the rest.
+- **Runs on your own computer.** Speech recognition and translation both work offline, on AMD, NVIDIA and Intel graphics cards or on the processor.
+- **Nothing to install by hand.** The app downloads the models, FFmpeg and the engine itself, checks every file, and puts them on the drive you choose.
+- **Timed to the voice.** Subtitles appear when somebody speaks, break where a phrase ends, and stay long enough to read.
 
-> The Python package and command line tool are still called `jp2subs`.
+> The Python package and the command line tool are called `jp2subs`.
 
 ## Install
 
-### Windows (recommended)
+### Windows
 
-Download `Nishizumi-Translations-Setup-<version>.exe` from the [latest release](https://github.com/nishizumi-maho/Nishizumi-Translations/releases/latest) and run it.
+Download `Nishizumi-Translations-Setup-<version>.exe` from the [latest release](https://github.com/nishizumi-maho/Nishizumi-Translations/releases/latest) and run it. Windows 10 and 11, 64-bit.
 
-- Installs per user, so there is no admin prompt.
-- Setup asks for two folders: the program itself, and where the models are downloaded. Point the second one at a roomier drive if the system disk is tight.
-- On first launch a short setup screen offers FFmpeg and a speech model, and lets you change the model folder again before anything downloads.
-- The app checks for new versions on startup and can update itself from the **About** page.
+- It installs for your user only, so there is no admin prompt.
+- Setup asks for two folders: one for the program, one for the models. Point the second at a drive with room.
+- The first start offers what your computer needs: about 700 MB with a graphics card, 1.6 GB without one.
+- New versions are found on startup and installed from the **About** page.
 
-### From source (any platform)
+### From source, on any system
+
+You need [uv](https://docs.astral.sh/uv/) and Python 3.12 or later.
 
 ```bash
 git clone https://github.com/nishizumi-maho/Nishizumi-Translations.git
 cd Nishizumi-Translations
-python -m venv .venv
+uv sync --all-extras
+uv run jp2subs setup
+uv run jp2subs ui
 ```
 
-Activate it — Windows `\.venv\Scripts\activate`, macOS/Linux `source .venv/bin/activate` — then:
+With pip instead: `pip install -e ".[gui,asr]"`.
 
-```bash
-pip install -e ".[gui,asr]"
-jp2subs setup
-jp2subs ui
-```
-
-`jp2subs setup` downloads FFmpeg and the recommended model. Requires Python 3.11+.
+The graphics card engine and the offline translator are Windows only for now. On Linux and macOS, speech runs on faster-whisper, and translation through DeepL, an AI service, or a program such as Ollama.
 
 ## Using the app
 
-The window has five sections down the left side.
-
 ### Transcribe
 
-1. Drop audio or video onto the panel, or click **Choose files**. Queue as many as you like.
-2. Pick a **Model**. Only installed models are listed; **Download another model…** jumps to Components.
-3. Choose the subtitle format, and tick **Romaji** if you want a romaji track alongside the Japanese one.
-4. Leave **Output folder** blank to get a `_jobs/<filename>` folder next to each input. With several files queued and a folder chosen, each file gets its own subfolder.
-5. **Advanced settings** holds the processing device, beam size, voice detection, CPU threads, compute type and raw faster-whisper arguments.
-6. Optionally tick **Translate after transcribing** and choose target languages — see [Translation](#translation).
-7. Click **Start transcription**. The stage timeline shows only the stages this run will use (Ingest → Transcribe → Romanize → Translate → Export) with live progress, and **Cancel** stops the queue including any running FFmpeg process.
+1. Drop files or whole folders onto the panel.
+2. Pick a **model**. The one installed at first start is a good choice; you can also use a model of your own from disk.
+3. Choose the subtitle format. Tick **Romaji** for a track in Latin letters.
+4. Tick **Translate after transcribing** and choose languages, if you want them.
+5. Click **Start transcription**.
+
+Each file gets a folder of its own, `_jobs/<file name>` next to it unless you choose another place. The Japanese subtitles are written before anything is translated, so a translation service that fails costs nothing; start again and it continues where it stopped. The transcript is kept as well: running the same file again, for another language or a different line length, skips the listening. Subtitles you have corrected by hand in the meantime are put aside as `.bak`.
+
+Under the results you find **lines worth checking**: hard to hear, not translated, or heard where no voice was detected.
+
+**Names and context** takes a list such as `西住みほ = Miho Nishizumi`, one name per line, and a sentence about what the video is. Translators and romaji both use the names.
 
 ### Finalize
 
-Takes a video plus an existing subtitle file and produces one of:
+Takes a video and one or more subtitle files, and puts them
 
-- **Sidecar file** — copies the subtitle next to the video with a matching name. Instant.
-- **Soft-mux** — embeds it as a selectable track (MKV takes ASS or SRT, MP4 takes SRT or VTT). No re-encode.
-- **Burn in** — renders it permanently into the picture, with controls for font, size, colour (via a colour picker), outline, shadow, background box, position and margin, plus codec/CRF/preset.
+- **next to the video**, named so players load them on their own (`Movie.pt-BR.srt`);
+- **inside the video**, as tracks that can be switched on and off. Picture, sound and existing tracks stay as they are;
+- **into the picture**. The video is encoded again, on the graphics card when it has an encoder that works. **Preview** shows one subtitle on its frame before you start.
 
 ### Components
 
-Everything downloadable, with its size, what it is for, and whether it is installed:
+Everything the app can download, with its size and state. Downloads can be paused and continued, and every file is compared with a checksum. A damaged one is offered for repair.
 
-**General purpose**
-
-| Model | Download | Quality | Speed |
+| Speech model | On any graphics card | For faster-whisper | Good for |
 | --- | --- | --- | --- |
-| Whisper Tiny | ~75 MB | Basic | Fastest |
-| Whisper Base | ~141 MB | Basic | Very fast |
-| Whisper Small | ~464 MB | Good | Fast |
-| Whisper Medium | ~1.4 GB | Very good | Moderate |
-| **Whisper Large v3 Turbo** | ~1.5 GB | Excellent | Fast |
-| Distil Whisper Large v3 | ~1.4 GB | Good | Fast |
-| Whisper Large v2 | ~2.9 GB | Excellent | Slow |
-| Whisper Large v3 | ~2.9 GB | Best | Slow |
+| **Whisper Large v3 Turbo** | 547 MB | 1.5 GB | Nearly everything. Start here. |
+| Whisper Large v3 | 1.0 GB | 2.9 GB | Emotional speech, when Turbo repeats itself |
+| Whisper Japanese 760M | | 1.4 GB | Clear speech on a processor |
+| Anime Whisper | 513 MB | 1.4 GB | Acted lines, cries and whispers |
+| Whisper Small | 252 MB | 464 MB | A quick draft on a weak computer |
 
-**Tuned for Japanese** — these usually beat a general model of the same size on Japanese audio.
+The app suggests the first column when it finds a graphics card, and the second one otherwise. Seven minutes of speech took Turbo 25 seconds on a Radeon RX 6900 XT and two and a half minutes on a Ryzen 9 5900X.
 
-| Model | Download | Notes |
-| --- | --- | --- |
-| Kotoba Whisper v2.0 | ~1.4 GB | Distilled for Japanese. Faster than Large v3 and often more accurate on it. Japanese only. |
-| Kotoba Whisper Bilingual v1.0 | ~1.4 GB | Japanese and English, including direct Japanese-to-English speech translation. |
-| Whisper Large v2 (Japanese tuned) | ~2.9 GB | Large v2 with 5k extra steps of Japanese. Heavy, strong on hard audio. |
+**Find another model** searches Hugging Face for anything in ggml or CTranslate2 format, including models published after this version of the app.
 
-Large v3 Turbo is the recommended starting point. Distil Large v3 is tuned for English, so it trails the others on Japanese.
-
-#### Find any other model
-
-The curated list is a starting point, not a limit. The **Find another model** box searches Hugging Face directly, so a Whisper release that appears after this app was built is one search away — no update needed.
-
-Anything published in CTranslate2 format works. The search only lists repositories that actually have `model.bin` and `config.json`, so nothing you can install will fail to load. You can also paste a repository id or a full `huggingface.co` URL. Models installed this way show up in the model picker next to the built-in ones and can be removed the same way.
-
-Also here:
-
-- **FFmpeg** (~163 MB, required) — a static build, trimmed to `ffmpeg` and `ffprobe`.
-- **NLLB-200 offline translator** (~1.2 GB, optional) — translates subtitles into ~200 languages locally. See [Translation](#translation).
-- **NVIDIA GPU acceleration** (~1.2 GB, optional, Windows x64) — the cuBLAS and cuDNN libraries that let transcription run on an NVIDIA card. Transcription works on CPU without it.
-
-Downloads resume if interrupted, can be cancelled, and are checked for free disk space first. **Remove** deletes a component again.
-
-Everything lands in a single folder, which by default is:
-
-- Windows: `%LOCALAPPDATA%\jp2subs`
-- macOS: `~/Library/Application Support/jp2subs`
-- Linux: `$XDG_DATA_HOME/jp2subs` or `~/.local/share/jp2subs`
-
-#### Installing on another drive
-
-Models run from a few hundred megabytes to several gigabytes, so the folder does not have to be on the system disk. Change it from **Components → Change location**, from **Settings → Install location**, or during Windows setup.
-
-Pick any folder on any drive — `D:\jp2subs`, an external disk, a NAS mount. The app offers to carry everything already downloaded across, so installed models keep working without being downloaded again; it warns first if the destination is short on space. Choosing a folder that already holds other files is declined, so removing a component can never delete anything of yours.
-
-The choice is recorded in `data_location.json` next to `config.toml`, and applies to models, FFmpeg, the GPU libraries and the update cache alike. `JP2SUBS_DATA_DIR` still overrides everything, which is handy for a portable install on a USB stick.
-
-### Settings
-
-Theme (dark or light, applied immediately), update preferences, translation engine keys, an optional FFmpeg path override, the install location for downloaded components, and the defaults used for every new run. Saved to:
-
-- Windows: `%APPDATA%\jp2subs\config.toml`
-- other: `~/.config/jp2subs/config.toml`
-
-### About
-
-Version, project links, and the update flow: check, download, install. The installer replaces the running copy and needs no admin rights.
-
-## Command line
-
-The GUI is one command away — `jp2subs ui` — but everything is scriptable.
-
-### Setup and components
-
-```bash
-jp2subs setup                          # ffmpeg + the recommended model
-jp2subs setup --model small --gpu      # a specific model, plus the CUDA libraries
-jp2subs setup --data-dir D:\\jp2subs    # install everything on another drive
-jp2subs components list                # what is installed, and what it costs
-jp2subs components search "whisper japanese"
-jp2subs components install large-v3
-jp2subs components install kotoba-tech/kotoba-whisper-v2.0-faster
-jp2subs components install translator  # the offline translation model
-jp2subs components remove tiny
-jp2subs components path                # where downloads live
-jp2subs components location            # that folder, plus space used and free
-jp2subs components location D:\\jp2subs # move everything to another drive
-jp2subs components location --default  # back to the standard per-user folder
-jp2subs deps doctor                    # check the whole setup
-```
-
-`install` and `remove` accept `ffmpeg`, `cuda`, `translator`, a model name like `large-v3-turbo`, a full key like `model:large-v3-turbo`, or any Hugging Face `owner/model` id.
-
-### Updates
-
-```bash
-jp2subs update            # is there a newer release?
-jp2subs update --install  # download it and start the installer
-jp2subs --version
-```
-
-### Pipeline
-
-```bash
-# 1) Extract audio into a workdir
-jp2subs ingest input.mkv --workdir workdir
-
-# 2) Transcribe to master.json
-jp2subs transcribe workdir/audio.flac --workdir workdir --model-size large-v3-turbo
-
-# 3) Add romaji (optional)
-jp2subs romanize workdir/master.json --workdir workdir
-
-# 3b) Translate (optional)
-jp2subs translate workdir/master.json --to en,pt-BR
-
-# 4) Export subtitles
-jp2subs export workdir/master.json --fmt ass --lang ja --out workdir/subs_ja.ass
-
-# 5) Deliver
-jp2subs sidecar  input.mkv workdir/subs_ja.ass --out-dir releases
-jp2subs softcode input.mkv workdir/subs_ja.ass --same-name --container mkv
-jp2subs hardcode input.mkv workdir/subs_ja.ass --same-name --suffix .hard --crf 18
-```
-
-`--model-size` takes a catalog name (`tiny`, `small`, `medium`, `large-v2`, `large-v3`, `large-v3-turbo`, `distil-large-v3`) or a path to your own CTranslate2 folder. Installed models resolve to a local folder, so transcription runs offline.
-
-### Batch and wizards
-
-```bash
-jp2subs batch <input_dir> --ext "mp4,mkv,flac" --workdir workdir --fmt srt
-jp2subs wizard     # guided single-file run
-jp2subs finalize   # guided mux/burn/sidecar
-```
-
-## GPU acceleration
-
-Install **NVIDIA GPU acceleration** from Components, leave the device on **Automatic**, and transcription uses the GPU when one is present, falling back to CPU otherwise. The app adds the downloaded cuBLAS/cuDNN folder to its own library search path — nothing is installed system-wide and `PATH` is left alone.
-
-Selecting a GPU-only compute type (`float16`) while running on CPU is silently downgraded to `int8` rather than failing.
+Models can live on any drive: **Change location** moves what is already there along. The folder has to be empty or its own, so that removing models never touches other files.
 
 ## Translation
 
-Tick **Translate after transcribing** on the Transcribe page, pick your languages, and each run writes `subs_ja.srt` plus one file per language. Tick the bilingual option as well and you also get `subs_en_bilingual.srt` with the translation on top and the Japanese underneath.
+| Translator | Needs | Your lines go to |
+| --- | --- | --- |
+| **AI translator on this computer** | 4.8 GB, or 1.8 GB for the light one | nobody |
+| **AI service** | A key for OpenAI, Google Gemini, OpenRouter or another service with the same API | that service |
+| **Ollama or LM Studio** | One of them running, with a model | nobody |
+| **DeepL** | A DeepL key; the free plan works | DeepL |
 
-Three engines are available, and you choose per run:
+All of them see the dialogue around a line, because Japanese often leaves out who does what. Lines are matched by number, so a model that skips one leaves a gap that is reported and never shifts the rest.
 
-| Engine | Needs | Privacy | Best at |
-| --- | --- | --- | --- |
-| **Offline (NLLB-200)** | A ~1.2 GB download | Nothing leaves the machine | Ordinary dialogue, ~200 languages, free forever |
-| **DeepL** | A DeepL API key | Text goes to DeepL | Natural everyday phrasing |
-| **OpenAI-compatible** | An endpoint, usually a key | Text goes to that endpoint | Names, honorifics and slang |
+The translator on this computer is [Tencent Hy-MT3](https://huggingface.co/tencent/Hy-MT3-7B-GGUF). The 7B version wants a graphics card with 8 GB of memory; a Radeon RX 6900 XT needs 0.7 seconds per line.
 
-The offline engine needs no extra Python packages: it runs on the CTranslate2 runtime already bundled for speech recognition. It is genuinely good on plain sentences, and genuinely weak on proper nouns — 黒森峰女学園 comes out as "Nursing Peak Girls' School". If character names matter to you, use the OpenAI-compatible engine.
+Set services up in **Settings → Translation**, where you can also test them. Keys are kept out of the settings file. On Windows they are encrypted for your account; elsewhere they are in a file only you can read. `DEEPL_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` and `OPENROUTER_API_KEY` are used when they are set.
 
-"OpenAI-compatible" means any server speaking the `/chat/completions` API — OpenAI, OpenRouter, or a local LM Studio or Ollama instance, which keeps things private *and* handles names well. Set the endpoint in **Settings → Translation engines**; leave the key empty for a local server.
-
-Keys are stored in plain text in your local `config.toml`, the same as every other setting.
-
-Translating from the command line:
+## Command line
 
 ```bash
-jp2subs translate workdir/master.json --to en,pt-BR
-jp2subs translate workdir/master.json --to es --engine openai --bilingual
-jp2subs translate x --list-languages
+jp2subs run episode.mkv --to en,pt-BR --romaji      # the whole job
+jp2subs run episode.mkv --engine deepl --to de --next-to-video
+jp2subs batch D:\Shows --to en                      # every file in a folder
+jp2subs wizard                                      # one file, with questions
 ```
+
+Files are processed with your settings from the app; options win over them. The exit code is 1 when something you asked for is missing.
+
+**Single steps**
+
+```bash
+jp2subs transcribe input.mkv --workdir work
+jp2subs romanize   work/master.json
+jp2subs translate  work/master.json --to es --engine openai --bilingual
+jp2subs export     work/master.json --fmt ass --lang ja --above es
+jp2subs languages                                   # the codes for --to
+```
+
+**Videos**
+
+```bash
+jp2subs sidecar  input.mkv work/subs_es.srt --same-name
+jp2subs softcode input.mkv work/subs_es.srt work/subs_ja.srt --same-name
+jp2subs hardcode input.mkv work/subs_es.srt --same-name --codec gpu
+jp2subs finalize                                    # with questions
+```
+
+**Models, tools and keys**
+
+```bash
+jp2subs setup --translator                          # what a first run needs
+jp2subs components list
+jp2subs components install large-v3                 # or engine, translator, owner/model ...
+jp2subs components verify                           # read everything again and compare
+jp2subs components location D:\jp2subs              # move it all to another drive
+jp2subs keys set deepl
+jp2subs doctor                                      # what works and what is missing
+jp2subs update --install
+```
+
+`jp2subs <command> --help` lists every option.
+
+## Where things are kept
+
+| | Windows | Linux | macOS |
+| --- | --- | --- | --- |
+| Models and tools | `%LOCALAPPDATA%\jp2subs`, or the folder you chose | `~/.local/share/jp2subs` | `~/Library/Application Support/jp2subs` |
+| Settings and keys | `%APPDATA%\jp2subs` | `~/.config/jp2subs` | `~/.config/jp2subs` |
+
+`JP2SUBS_DATA_DIR` overrides the first one, which is handy for a USB stick.
+
+The app connects to GitHub for updates, FFmpeg and the engine (evermeet.cx for FFmpeg on macOS), to Hugging Face for models, to PyPI for the NVIDIA libraries, and to a translation service if you set one up. Nothing else, and nothing about you or your files.
+
+## When something does not work
+
+- `jp2subs doctor`, or **About → Copy a report for bug reports**, tells what is there and what is missing. The report leaves out names, keys and file names.
+- **It runs on the processor although there is a graphics card.** Update the graphics driver, then look at the log of the run: it says why the card was not used.
+- **Text appears where nobody speaks.** Keep **Skip long stretches without speech** on, and look at the lines worth checking.
+- **Names come out wrong.** Add them under **Names and context** and run the file again; only the translation is repeated.
 
 ## Building
 
 ```powershell
-python build_executable.py --mode onedir --clean
+uv sync --locked --extra gui --extra asr --group build
+uv run --no-sync python build_executable.py --clean --self-test
+iscc /DMyAppVersion=3.0.0 installer\jp2subs.iss
 ```
 
-Produces `dist/NishizumiTranslations/`. To build the Windows installer you also need [Inno Setup 6](https://jrsoftware.org/isinfo.php):
+The first two commands produce `dist/NishizumiTranslations/` and check that it is complete. The installer needs [Inno Setup](https://jrsoftware.org/isinfo.php) 6.6 or later.
 
-```powershell
-iscc /DMyAppVersion=2.1.0 installer\jp2subs.iss
-```
-
-Which writes `dist/installer/Nishizumi-Translations-Setup-2.1.0.exe`.
-
-Releases are automated: pushing a `v*` tag runs [`.github/workflows/release.yml`](.github/workflows/release.yml), which builds the bundle, compiles the installer, and attaches it plus a SHA-256 checksum to the GitHub release. The workflow fails if the tag does not match `jp2subs.__version__`.
-
-The same workflow can be started by hand from the **Actions** tab — give it a tag such as `v2.3.0` and the branch to cut it from (`main` by default). It builds an existing tag as-is, and creates the tag itself when there is none yet, after the version check passes. That is the route to use when you cannot push a tag from where you are working.
-
-The app icon is generated from the logo the UI draws:
+Pushing a `v*` tag runs [the release workflow](.github/workflows/release.yml): tests, bundle, installer, checksum, attestation, GitHub release. It can also be started from the **Actions** tab with a tag that does not exist yet. The tag has to match `jp2subs.__version__`. Anyone can check where an installer was built:
 
 ```bash
-python assets/generate_icon.py
+gh attestation verify Nishizumi-Translations-Setup-3.0.0.exe --repo nishizumi-maho/Nishizumi-Translations
 ```
 
-## Repository layout
-
-- `src/jp2subs/` — CLI, pipeline, ASR, subtitles, FFmpeg helpers
-- `src/jp2subs/runtime/` — the self-install layer: catalog, search, downloader, component manager, storage location, updater
-- `src/jp2subs/translation/` — language registry and the offline/DeepL/OpenAI engines
-- `src/jp2subs/gui/` — theme, shared widgets, and one module per page under `pages/`
-- `installer/` — Inno Setup script
-- `assets/` — app icon and its generator
-- `tests/` — test suite
-
-## Master JSON format
-
-See [`examples/master.sample.json`](examples/master.sample.json).
-
-```json
-{
-  "meta": { "source": "...", "created_at": "...", "tool_versions": {}, "settings": {} },
-  "segments": [
-    { "id": 1, "start": 12.34, "end": 15.82, "ja_raw": "...", "romaji": "..." }
-  ]
-}
-```
-
-## Tests
+## Developing
 
 ```bash
-pip install -e ".[gui,asr]"
-pip install pytest
-pytest
+uv sync --all-extras
+uv run pytest
+uv run ruff check .
 ```
 
-The suite runs offline — no test downloads a model or contacts GitHub.
+The tests use no network, no model and no graphics card. A few run FFmpeg on one-second clips; they are skipped when it is not on `PATH` or in `JP2SUBS_TEST_FFMPEG`.
+
+- `src/jp2subs/pipeline.py`: the whole job, step by step
+- `src/jp2subs/asr/`: the two speech engines, voice detection, clean-up
+- `src/jp2subs/cues.py`, `linebreak.py`, `subtitles.py`: from words to subtitle files
+- `src/jp2subs/translation/`: languages, translators, services
+- `src/jp2subs/runtime/`: catalog, downloads, components, updates
+- `src/jp2subs/gui/`: theme, shared widgets, one module per page
+- `installer/`, `build_executable.py`: packaging
+
+Each run leaves a `master.json` with every line, its times, romaji and translations. See [the example](examples/master.sample.json).
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
-
-Whisper models are the [Systran](https://huggingface.co/Systran) and [Mobius Labs](https://huggingface.co/mobiuslabsgmbh) CTranslate2 conversions. FFmpeg builds come from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds).
+MIT, see [LICENSE](LICENSE). What the app is built on and downloads is listed in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
