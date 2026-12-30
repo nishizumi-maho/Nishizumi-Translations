@@ -260,7 +260,8 @@ begin
     // drive with the models is not plugged in today.
     if CompareText(Chosen, ShownDataDir) = 0 then
       Exit;
-    if HoldsOtherFiles(Chosen) then
+    // Nobody but the app uses the standard folder, whatever is left in it.
+    if (CompareText(Chosen, DefaultDataDir()) <> 0) and HoldsOtherFiles(Chosen) then
     begin
       Chosen := AddBackslash(Chosen) + 'jp2subs';
       if MsgBox('That folder already holds other files. Setup will use a new one inside it, ' +

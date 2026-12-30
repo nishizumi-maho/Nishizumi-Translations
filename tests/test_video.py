@@ -5,6 +5,7 @@ They are about file names, tracks and formats, not about picture quality.
 """
 from __future__ import annotations
 
+import json
 import subprocess
 import wave
 from array import array
@@ -298,6 +299,15 @@ def test_a_recording_that_changes_to_stereo_and_back_stays_in_time(real_ffmpeg, 
     begins = [at / 100 for at, now in enumerate(loud) if now and not any(loud[max(0, at - 10) : at])]
     assert begins == pytest.approx([0.4, 1.4, 2.4], abs=0.15)
     assert not list(tmp_path.glob("*.mka"))
+
+
+def test_the_clock_of_another_programme_is_no_delay(monkeypatch):
+    # One recording with several channels in it, and a clock for each.
+    streams = [{"codec_name": "aac", "start_time": start} for start in ("21000.180", "21001.100", "57000.412")]
+    answer = json.dumps({"streams": streams, "format": {"format_name": "mpegts", "start_time": "21000.180"}})
+    monkeypatch.setattr(audio, "resolve_media_tool", lambda name: name)
+    monkeypatch.setattr(audio.process, "run", lambda *_args, **_kw: subprocess.CompletedProcess([], 0, answer, ""))
+    assert [track.delay for track in audio.audio_tracks("x.ts")] == pytest.approx([0.0, 0.92, 0.0])
 
 
 def test_a_track_without_sound_is_named(monkeypatch, tmp_path):

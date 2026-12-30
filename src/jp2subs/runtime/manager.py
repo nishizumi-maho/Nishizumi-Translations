@@ -185,13 +185,12 @@ class ComponentManager:
     def _unlisted(self) -> list[Component]:
         """What works although the list does not have it: put there by hand, or lost from the list by version 2.
 
-        It may just as well belong to another program. So the app uses it, but
-        never deletes it.
+        Outside the standard folder it may just as well belong to another
+        program. So the app uses it, but never deletes it.
         """
 
-        known = store.own_folders(store.data_dir())
-        found = [item for item in catalog.everything() if self.install_path(item) not in known]
-        return [item for item in found if self._state(item) == "installed"]
+        listed = self._manifest()
+        return [item for item in catalog.everything() if item.key not in listed and self._state(item) == "installed"]
 
     # -- paths ------------------------------------------------------------
 
@@ -340,7 +339,7 @@ class ComponentManager:
         return not self.missing_required()
 
     def total_size(self) -> int:
-        return store.used_space() + sum(store.dir_size(self.install_path(item)) for item in self._unlisted())
+        return store.used_space(also=[self.install_path(item) for item in self._unlisted()])
 
     # -- speech models ----------------------------------------------------
 

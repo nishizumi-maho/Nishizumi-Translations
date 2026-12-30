@@ -282,12 +282,16 @@ def parse_numbered(content: str, expected: int) -> list[str]:
 #: How models put it when they do not want to translate a line.
 _DECLINE = re.compile(
     r"\b(?:can(?:no|['’])t|can not|unable to|not able to|won['’]t)(?!\s+you\b)\s+(?:\w+\s+){0,2}?"
-    r"(?:assist (?:you )?(?:with|in)\b|help (?:you )?with (?:that|this)\b|translate\b|comply with\b"
+    r"(?:assist (?:you )?(?:with|in)\b|help (?:you )?with (?:(?:that|this)\b|translat)|translate\b|comply with\b"
     r"|(?:provide|continue|offer|fulfill?|complete)\b.*\b(?:translation|request|content)\b)",
     re.IGNORECASE,
 )
 _ABOUT_THE_TASK = re.compile(r"\btranslat|\b(?:this|that) (?:request|content|text)\b", re.IGNORECASE)
-_NEGATION = re.compile(r"な[いくかけ]|ね[えぇー]|ん(?:[。！？!?]|$)|ませ[んぬ]|ぬ|ず|無理|だめ|ダメ|駄目|嫌|いや|イヤ|断")
+#: Somebody who does not help or accept, in the Japanese itself.
+_CANNOT_HELP = re.compile(
+    r"断[らりるれろっわ]|(?:手伝|助け|助力|協力|力にな|役に立|手を貸|受け|応[じえ]|従)[^。！？!?、…]*"
+    r"(?:な[いくかけ]|ね[えぇー]|ん(?:[。！？!?…]|$)|ませ[んぬ]|ぬ|ず|かね|無理)"
+)
 
 
 def declined(source: str, text: str) -> bool:
@@ -296,7 +300,7 @@ def declined(source: str, text: str) -> bool:
     Characters cannot help each other either, but then the Japanese says so.
     """
 
-    return bool(_DECLINE.search(text)) and bool(_ABOUT_THE_TASK.search(text) or not _NEGATION.search(source))
+    return bool(_DECLINE.search(text)) and bool(_ABOUT_THE_TASK.search(text) or not _CANNOT_HELP.search(source))
 
 
 def _kana(text: str) -> int:

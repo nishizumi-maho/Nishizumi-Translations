@@ -146,22 +146,23 @@ def test_an_interrupted_move_can_be_run_again(sandbox, monkeypatch):
     _list(source, "tools/ffmpeg")
     for alias in ("medium", "small"):  # as on another drive: the files have to be copied
         (target / "models" / alias).mkdir(parents=True)
-    real, moved = store.shutil.copy2, []
+    real, moved = store._copy, []
 
     def unplugged(item, destination):
         if len(moved) == 2:
-            Path(destination).write_bytes(b"half")
+            store._half_copied(destination).write_bytes(b"half")
             raise OSError("The device is not ready")
-        moved.append(real(item, destination))
+        moved.append(item)
+        yield from real(item, destination)
 
-    monkeypatch.setattr(store.shutil, "copy2", unplugged)
+    monkeypatch.setattr(store, "_copy", unplugged)
     with pytest.raises(OSError, match="not ready"):
         store.set_data_dir(target, move_existing=True)
     # The old folder is still the one in use, and complete.
     assert store.data_dir() == source
     assert len(list(source.rglob("model.bin"))) == 2 and (source / "tools" / "ffmpeg" / "ffmpeg.exe").exists()
 
-    monkeypatch.setattr(store.shutil, "copy2", real)
+    monkeypatch.setattr(store, "_copy", real)
     store.remove_path(source / "tools" / "ffmpeg")
     store.set_data_dir(target, move_existing=True)
     assert {path.stat().st_size for path in target.rglob("model.bin")} == {64}
@@ -321,6 +322,7 @@ def test_a_forced_folder_is_not_emptied(sandbox, monkeypatch):
 
 def test_what_the_list_lost_still_comes_along(sandbox, windows, install):
     # Version 2 copied one list over another when folders were joined.
+    _use(sandbox / "AI")
     manager = ComponentManager()
     folders = {key: install(key) for key in ("model:small", "ggml:small", "translate:hy-mt3-1.8b", "engine:ggml")}
     manager._record("model:small", folders["model:small"])
@@ -334,6 +336,14 @@ def test_what_the_list_lost_still_comes_along(sandbox, windows, install):
     # It may be somebody else's, so it stays where it was as well.
     assert set(done.kept) == {folder for key, folder in folders.items() if key != "model:small"}
     assert not (old / "models" / "small").exists() and (old / "tools" / "engine").is_dir()
+    # The folder can be used again, for a fresh start.
+    assert store.validate_location(old) == ""
+    # In the standard folder everything is the app's, on the list or not.
+    manager.relocate(None, move=True)
+    store.write_manifest({})
+    done = manager.relocate(sandbox / "disk-e" / "jp2subs", move=True)
+    assert done.remarks() == [] and all(manager.is_installed(key) for key in folders)
+    assert set(store.read_manifest()) == set(folders) and not store.default_data_dir().exists()
 
 
 def test_another_window_does_not_take_entries_off_the_list(sandbox, install):
@@ -377,6 +387,60 @@ def test_a_copy_is_on_the_disk_before_the_original_goes(sandbox, monkeypatch):
     assert _files(target / "models" / "small") == {"config.json", "model.bin"}
 
 
+def test_the_old_folder_is_complete_until_the_new_one_is_in_use(sandbox, windows, install, monkeypatch):
+    # Closed in the task manager while the one that has to be copied is on its way.
+    _use(sandbox / "AI")
+    manager = ComponentManager()
+    folders = {key: install(key) for key in ("model:small", "engine:ggml", "ggml:small")}
+    for key in ("model:small", "engine:ggml"):
+        manager._record(key, folders[key])
+    monkeypatch.setattr(store._Move, "undo", lambda self: None)
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(store, "_copy", lambda item, place: (_ for _ in ()).throw(KeyboardInterrupt))
+        with pytest.raises(KeyboardInterrupt):
+            manager.relocate(sandbox / "disk-d" / "jp2subs", move=True)
+    assert store.data_dir() == sandbox / "AI" and all(manager.is_installed(key) for key in folders)
+    manager.relocate(sandbox / "disk-d" / "jp2subs", move=True)
+    assert all(manager.is_installed(key) for key in folders)
+
+
+def test_half_a_copy_does_not_take_the_room_for_a_whole_one(sandbox, monkeypatch):
+    model = _installed_model(store.data_dir())
+    target = sandbox / "disk-d" / "jp2subs"
+    half = store._half_copied(target / "models" / "small" / "model.bin")
+    half.parent.mkdir(parents=True)
+    half.write_bytes(b"0" * 50)
+    _list(target, "models/small")
+    monkeypatch.setattr(store, "free_space", lambda path=None: 100 - (50 if half.exists() else 0))
+
+    store.set_data_dir(target, move_existing=True)
+    assert _files(target / "models" / "small") == {"config.json", "model.bin"} and not model.exists()
+
+
+def test_the_way_back_to_the_standard_folder_is_always_open(sandbox):
+    standard = store.default_data_dir()
+    _use(sandbox / "AI")
+    (standard / "models" / "mine").mkdir(parents=True)
+    (standard / "models" / "mine" / "notes.txt").write_text("mine", encoding="utf-8")
+    assert store.validate_location(standard) == ""
+    store.set_data_dir(None, move_existing=True)
+    assert store.data_dir() == standard and (standard / "models" / "mine" / "notes.txt").exists()
+
+
+def test_a_download_that_version_2_left_unfinished_comes_along(sandbox, small_catalog):
+    # It was not on the list and had no note in it.
+    _use(sandbox / "AI")
+    manager = ComponentManager()
+    item = catalog.component("model:large-v3")
+    manager._staging(item).mkdir(parents=True)
+    (manager._staging(item) / "model.bin.part").write_bytes(b"0" * 10)
+    _installed_model(store.data_dir())
+    assert store.used_space() == 76
+
+    manager.relocate(sandbox / "disk-d" / "jp2subs", move=True)
+    assert manager.status(item.key).partial == 10 and not (sandbox / "AI").exists()
+
+
 def test_a_first_download_that_is_not_finished_comes_along(sandbox, small_catalog):
     manager = ComponentManager()
     item = catalog.component("model:small")
@@ -397,8 +461,10 @@ def test_a_list_that_was_cut_off_is_put_together_again(sandbox, small_catalog):
     store.manifest_path().write_text('{"model:small": {"pa', encoding="utf-8")
     assert store.used_space() == 66 and list(store.read_manifest()) == ["model:small"]
 
-    store.write_manifest({"style": "of a web project"})
-    assert store.own_folders(store.data_dir()) == [] and store.read_manifest() == {}
+    other = sandbox / "web project"
+    _installed_model(other)
+    store.write_manifest({"style": "of a web project"}, other)
+    assert store.own_folders(other) == [] and store.read_manifest(other) == {}
 
 
 def test_a_drive_without_room_is_noticed_first(sandbox, monkeypatch):

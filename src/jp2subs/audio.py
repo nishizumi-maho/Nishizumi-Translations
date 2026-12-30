@@ -42,6 +42,8 @@ _JAPANESE = {"ja", "jpn", "jp", "japanese"}
 #: Formats whose clock may jump. FFmpeg counts from the first stream it is asked
 #: for there, and so forgets that the sound began after the picture.
 _JUMPY = {"mpegts", "mpeg", "ogg"}
+#: Seconds. More than that is the clock of another programme in the same recording.
+_LONGEST_DELAY = 60.0
 
 
 @dataclass(frozen=True)
@@ -110,6 +112,7 @@ def audio_tracks(path: str | Path) -> list[AudioTrack]:
     tracks = []
     for index, stream in enumerate(data.get("streams") or []):
         sound = _seconds(stream.get("start_time"))
+        late = sound - begins if sound is not None and begins is not None else 0.0
         tags = {str(k).lower(): str(v) for k, v in (stream.get("tags") or {}).items()}
         tracks.append(
             AudioTrack(
@@ -118,7 +121,7 @@ def audio_tracks(path: str | Path) -> list[AudioTrack]:
                 language=tags.get("language", "").replace("und", ""),
                 title=tags.get("title", ""),
                 default=bool((stream.get("disposition") or {}).get("default")),
-                delay=max(0.0, sound - begins) if sound is not None and begins is not None else 0.0,
+                delay=late if 0 < late < _LONGEST_DELAY else 0.0,
             )
         )
     return tracks
@@ -217,8 +220,8 @@ def decode(
     filters = ",".join([IN_TIME_FILTER, *([LEVEL_FILTER] if level else [])])
     try:
         for command, empty in (
-            ([*start, "-itsoffset", f"{delay:.3f}", "-i", str(source), "-map", stream, "-vn", "-sn", *pcm, str(even)], 1000),
-            ([*start, "-copyts", "-i", str(even), "-af", filters, *pcm, str(target)], 100),
+            ([*start, "-i", str(source), "-map", stream, "-vn", "-sn", *pcm, str(even)], 1000),
+            ([*start, "-copyts", "-itsoffset", f"{delay:.3f}", "-i", str(even), "-af", filters, *pcm, str(target)], 100),
         ):
             run_command(command, "ffmpeg audio extraction", is_cancelled=is_cancelled)
             written = Path(command[-1])

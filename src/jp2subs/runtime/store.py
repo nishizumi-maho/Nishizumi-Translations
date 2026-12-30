@@ -19,7 +19,7 @@ import shutil
 import sys
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -190,15 +190,22 @@ def own_folders(root: Path) -> list[Path]:
 
     People point it at a folder they use for other things too, and "models" or
     "tools" is what plenty of programs call theirs. So a name proves nothing:
-    the list of what is installed does.
+    the list of what is installed does. Only the standard folder is the app's
+    alone, and there the usual names will do as well.
     """
 
+    from . import catalog
+
+    usual = {item.place for item in catalog.everything()}
     listed = _load_manifest(root)
     places = {_place_of(str(entry.get("path") or "")) for entry in (listed or {}).values()} - {""}
+    if root == default_data_dir():
+        places |= usual
     found = [root / f"{place}{ending}" for place in sorted(places) for ending in ("", ".incomplete", ".old")]
+    # Downloads that are not finished are not on the list yet. Version 2 left no note in them.
+    found += [root / f"{place}.incomplete" for place in sorted(usual)]
     for name in _PLACES:
         if (root / name).is_dir():
-            # The very first download is not on the list yet.
             found += [item for item in (root / name).glob("*.incomplete") if (item / DOWNLOAD_NOTE).is_file()]
     if listed is not None:
         found += [root / name for name in _WORKSPACES]
@@ -232,7 +239,8 @@ def looks_like_data_dir(path: Path) -> bool:
     """True when *path* is empty or was already used by this app.
 
     A folder that merely has "models" in it is not enough. Plenty of programs
-    keep one, and removing components must never reach their files.
+    keep one, and removing components must never reach their files. The standard
+    folder is the app's own, whatever is left in it.
     """
 
     path = Path(path)
@@ -240,7 +248,7 @@ def looks_like_data_dir(path: Path) -> bool:
         return True
     if not path.is_dir():
         return False
-    if _load_manifest(path) is not None:
+    if path == default_data_dir() or _load_manifest(path) is not None:
         return True
     return all(entry.name in _FOLDERS and not _has_files(entry) for entry in path.iterdir())
 
@@ -392,9 +400,10 @@ class _Move:
     def bring_over(self, on_progress: MoveProgress | None) -> None:
         """Make everything available in the new folder.
 
-        On the same drive folders are renamed. Across drives the files are
-        copied one at a time so the caller can show progress, and an interrupted
-        copy continues where it stopped.
+        Across drives the files are copied one at a time so the caller can show
+        progress, and an interrupted copy continues where it stopped. On the
+        same drive folders are renamed. That takes no time and comes last, so
+        that the old folder is complete for as long as it is the one in use.
         """
 
         self._folders = own_folders(self.source)
@@ -404,16 +413,25 @@ class _Move:
         # First, so that a folder filled only halfway is still known to be ours.
         added = {key: {"path": str(folder)} for key, folder in self.unlisted.items()}
         write_manifest({**added, **read_manifest(self.target), **read_manifest(self.source)}, self.target)
-        for folder in self._folders:
-            self._take(folder, ours=True)
-        for folder in others:
-            self._take(folder, ours=False)
+
+        renaming = [folder for folder in self._folders if self._can_be_renamed(folder)]
+        for folder in (*self._folders, *others):
+            if folder not in renaming:
+                self._collect(folder, ours=folder not in others)
         self._copy_all(on_progress)
+        while stuck := self._rename(renaming):
+            # Something in there is open. The others go back until it is copied.
+            self.undo()
+            renaming = [folder for folder in renaming if folder not in stuck]
+            for folder in stuck:
+                self._collect(folder, ours=True)
+            self._copy_all(on_progress)
 
     def undo(self) -> None:
         """Put back what was renamed. Copies stay, for the next attempt."""
 
-        for folder, place in self._renamed:
+        while self._renamed:
+            folder, place = self._renamed.pop()
             with suppress(OSError):
                 place.rename(folder)
 
@@ -426,20 +444,33 @@ class _Move:
             if place not in known and _has_files(place) and not same_place(folder, place):
                 raise ValueError(f"{place} is there already and does not come from this app. Move it away, or pick another folder.")
 
-    def _take(self, folder: Path, *, ours: bool) -> None:
+    def _can_be_renamed(self, folder: Path) -> bool:
         place = self.target / folder.relative_to(self.source)
-        if place.exists() and same_place(folder, place):
-            return  # there already, by another name
-        ours = ours and not _through_link(folder, self.source)
-        if ours and not place.exists():
+        same_drive = folder.stat().st_dev == self.target.stat().st_dev
+        return same_drive and not place.exists() and not _through_link(folder, self.source)
+
+    def _rename(self, folders: Sequence[Path]) -> list[Path]:
+        """Rename all of them. Returns the ones that would not go."""
+
+        stuck = []
+        for folder in folders:
+            place = self.target / folder.relative_to(self.source)
             place.parent.mkdir(parents=True, exist_ok=True)
             try:
                 folder.rename(place)
             except OSError:
-                pass  # another drive, or something has a file open
+                stuck.append(folder)
             else:
                 self._renamed.append((folder, place))
-                return
+        return stuck
+
+    def _collect(self, folder: Path, *, ours: bool) -> None:
+        """Note the files in a folder that have to be copied, and which of them go afterwards."""
+
+        place = self.target / folder.relative_to(self.source)
+        if place.exists() and same_place(folder, place):
+            return  # there already, by another name
+        ours = ours and not _through_link(folder, self.source)
         if not ours:
             self.kept.append(folder)
         for root, _folders, names in os.walk(folder, followlinks=True):
@@ -453,14 +484,17 @@ class _Move:
     def _copy_all(self, on_progress: MoveProgress | None) -> None:
         # What says that a download is ours goes first, in case this is interrupted.
         wanted = sorted((pair for pair in self._copies if not _is_copy(*pair)), key=lambda pair: pair[0].name != DOWNLOAD_NOTE)
+        for _item, place in wanted:
+            with suppress(OSError):
+                _half_copied(place).unlink(missing_ok=True)  # it would count as used space
         needed, free = sum(_size_of(item) for item, _ in wanted), free_space(self.target)
         if free and free < needed * 1.01:
             raise ValueError(f"Moving needs {human_size(needed)}, but only {human_size(free)} is free on that drive.")
         done = 0
         for item, place in wanted:
-            _copy(item, place)
-            done += _size_of(item)
-            _report(on_progress, done, needed, str(item.relative_to(self.source)))
+            for size in _copy(item, place):
+                done += size
+                _report(on_progress, done, needed, str(item.relative_to(self.source)))
         if not wanted:
             _report(on_progress, 1, 1, "")
 
@@ -475,13 +509,14 @@ class _Move:
                 self.in_use.append(item)
         for folder in self._folders:
             _remove_empty(folder)
-        # What is still there stays on the list, so that the folder can be used again.
+        # What is still there stays on the list, and the list with it, so that
+        # the folder can be used again.
         left = {
             key: entry for key, entry in read_manifest(self.source).items()
             if (place := _place_of(str(entry.get("path") or ""))) and _has_files(self.source / place)
         }  # fmt: skip
         with suppress(OSError):
-            if left:
+            if left or self.kept or self.in_use:
                 write_manifest(left, self.source)
             else:
                 (self.source / MANIFEST).unlink()
@@ -545,17 +580,25 @@ def _is_copy(source: Path, target: Path) -> bool:
     return here.st_size == there.st_size and abs(here.st_mtime - there.st_mtime) <= 2
 
 
-def _copy(source: Path, target: Path) -> None:
+def _half_copied(target: Path) -> Path:
+    return target.with_name(target.name + ".moving")
+
+
+def _copy(source: Path, target: Path) -> Iterator[int]:
+    """Copy a file, telling the size of every piece once it is written."""
+
     target.parent.mkdir(parents=True, exist_ok=True)
-    partial = target.with_name(target.name + ".moving")
-    shutil.copy2(source, partial)
-    try:
+    partial = _half_copied(target)
+    with source.open("rb") as reader, partial.open("wb") as writer:
+        while piece := reader.read(16 * 1024**2):
+            writer.write(piece)
+            yield len(piece)
         # The original is deleted later. By then this has to be on the disk and
         # not only in memory, or a power cut leaves a file full of zeros.
-        with partial.open("r+b") as handle:
-            os.fsync(handle.fileno())
-    except PermissionError:
-        pass  # read-only, like the original
+        writer.flush()
+        with suppress(OSError):  # not every network drive can
+            os.fsync(writer.fileno())
+    shutil.copystat(source, partial)
     os.replace(partial, target)
 
 
@@ -612,10 +655,10 @@ def dir_size(path: Path) -> int:
     return total
 
 
-def used_space(folder: Path | None = None) -> int:
+def used_space(folder: Path | None = None, also: Iterable[Path] = ()) -> int:
     """Bytes taken by downloads, leaving out whatever else is in that folder."""
 
-    return sum(dir_size(item) for item in own_folders(folder or data_dir()))
+    return sum(map(dir_size, {*own_folders(folder or data_dir()), *also}))
 
 
 def _has_files(path: Path) -> bool:
