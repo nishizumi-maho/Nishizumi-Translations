@@ -1,13 +1,14 @@
 """Design tokens and the global stylesheet for the desktop app.
 
 Two palettes share one stylesheet template, so adding a colour means adding it
-to both :data:`DARK` and :data:`LIGHT` and nothing else.
+to both :data:`DARK` and :data:`LIGHT` and nothing else. Text colours keep a
+contrast of at least 4.5:1 on every background they are used on.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 
-from PySide6 import QtGui, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 
 
 @dataclass(frozen=True)
@@ -28,7 +29,8 @@ class Palette:
     accent: str
     accent_hover: str
     accent_pressed: str
-    accent_text: str
+    accent_text: str     # text on the accent colour
+    accent_fg: str       # text in the accent colour
     accent_soft: str     # tinted background for selected nav / chips
     success: str
     success_soft: str
@@ -47,14 +49,15 @@ DARK = Palette(
     surface_hover="#1c2436",
     sidebar="#0e1320",
     border="#232c40",
-    border_strong="#33405c",
+    border_strong="#4a5878",
     text="#e8ecf5",
     text_muted="#98a3bb",
-    text_faint="#6b7794",
+    text_faint="#8590ab",
     accent="#6366f1",
     accent_hover="#7c7ef5",
     accent_pressed="#4f46e5",
     accent_text="#ffffff",
+    accent_fg="#a5b4fc",
     accent_soft="#232a4d",
     success="#34d399",
     success_soft="#12312a",
@@ -73,14 +76,15 @@ LIGHT = Palette(
     surface_hover="#eef1f8",
     sidebar="#ffffff",
     border="#e1e6f0",
-    border_strong="#c8d0e0",
+    border_strong="#a9b4c9",
     text="#141a29",
     text_muted="#5b6780",
-    text_faint="#8a94aa",
+    text_faint="#667188",
     accent="#4f46e5",
     accent_hover="#4338ca",
     accent_pressed="#3730a3",
     accent_text="#ffffff",
+    accent_fg="#4338ca",
     accent_soft="#ecebfd",
     success="#059669",
     success_soft="#e5f6f0",
@@ -102,7 +106,13 @@ def active_palette() -> Palette:
 
 
 def palette_for(name: str) -> Palette:
-    return PALETTES.get((name or "dark").lower(), DARK)
+    """The palette behind a theme setting; ``system`` follows the desktop."""
+
+    chosen = (name or "system").lower()
+    if chosen == "system":
+        light = QtGui.QGuiApplication.styleHints().colorScheme() == QtCore.Qt.ColorScheme.Light
+        return LIGHT if light else DARK
+    return PALETTES.get(chosen, DARK)
 
 
 def _qt_palette(colors: Palette) -> QtGui.QPalette:
@@ -159,7 +169,7 @@ QLabel#BrandVersion {{
 
 QPushButton#NavItem {{
     background-color: transparent;
-    border: none;
+    border: 1px solid transparent;
     border-radius: 9px;
     padding: 9px 12px;
     text-align: left;
@@ -175,7 +185,7 @@ QPushButton#NavItem:hover {{
 
 QPushButton#NavItem:checked {{
     background-color: {c.accent_soft};
-    color: {c.accent};
+    color: {c.accent_fg};
     font-weight: 600;
 }}
 
@@ -246,6 +256,10 @@ QPushButton:hover {{
     border-color: {c.accent};
 }}
 
+QPushButton:focus, QPushButton#NavItem:focus {{
+    border: 1px solid {c.accent_fg};
+}}
+
 QPushButton:pressed {{
     background-color: {c.accent_soft};
 }}
@@ -273,6 +287,10 @@ QPushButton#Primary:pressed {{
     background-color: {c.accent_pressed};
 }}
 
+QPushButton#Primary:focus {{
+    border: 1px solid {c.text};
+}}
+
 QPushButton#Primary:disabled {{
     background-color: {c.surface_hover};
     border-color: {c.border};
@@ -291,29 +309,29 @@ QPushButton#Danger:hover {{
 
 QPushButton#Ghost {{
     background-color: transparent;
-    border: none;
-    color: {c.accent};
+    border: 1px solid transparent;
+    color: {c.accent_fg};
     padding: 4px 8px;
     font-weight: 600;
 }}
 
 QPushButton#Ghost:hover {{
-    color: {c.accent_hover};
     background-color: {c.accent_soft};
 }}
 
-QPushButton#Link {{
-    background: transparent;
-    border: none;
-    color: {c.accent};
-    padding: 0;
-    text-align: left;
-    font-weight: 500;
+QPushButton#Ghost:focus {{
+    border-color: {c.accent_fg};
+}}
+
+QPushButton#Ghost:disabled {{
+    color: {c.text_faint};
+    background-color: transparent;
 }}
 
 QToolButton#Disclosure {{
     background: transparent;
-    border: none;
+    border: 1px solid transparent;
+    border-radius: 6px;
     color: {c.text_muted};
     font-weight: 600;
     padding: 2px;
@@ -321,6 +339,10 @@ QToolButton#Disclosure {{
 
 QToolButton#Disclosure:hover {{
     color: {c.text};
+}}
+
+QToolButton#Disclosure:focus {{
+    border-color: {c.accent_fg};
 }}
 
 /* ---------- inputs ---------- */
@@ -344,9 +366,45 @@ QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled {{
     color: {c.text_faint};
 }}
 
-/* The drop-down and spin-box arrows are left to the Fusion style. Overriding
-   those subcontrols in a stylesheet suppresses the native arrow, and Qt does
-   not honour the CSS border-triangle trick used on the web. */
+/* The arrows are painted by ComboBox and SpinBox in common.py: Qt style sheets
+   only take them from image files, and the native ones square off the corners. */
+
+QComboBox {{
+    padding-right: 28px;
+}}
+
+QComboBox::drop-down {{
+    border: none;
+    background: transparent;
+    width: 26px;
+}}
+
+QSpinBox, QDoubleSpinBox {{
+    padding-right: 24px;
+}}
+
+QSpinBox::up-button, QDoubleSpinBox::up-button {{
+    subcontrol-origin: border;
+    subcontrol-position: top right;
+    border: none;
+    background: transparent;
+    width: 24px;
+}}
+
+QSpinBox::down-button, QDoubleSpinBox::down-button {{
+    subcontrol-origin: border;
+    subcontrol-position: bottom right;
+    border: none;
+    background: transparent;
+    width: 24px;
+}}
+
+QComboBox::down-arrow, QSpinBox::up-arrow, QSpinBox::down-arrow,
+QDoubleSpinBox::up-arrow, QDoubleSpinBox::down-arrow {{
+    image: none;
+    width: 0;
+    height: 0;
+}}
 
 QComboBox QAbstractItemView {{
     background-color: {c.surface};
@@ -358,27 +416,14 @@ QComboBox QAbstractItemView {{
     outline: none;
 }}
 
-QCheckBox {{
+/* AppStyle draws the box and its tick. */
+QCheckBox, QRadioButton {{
     spacing: 8px;
     color: {c.text};
 }}
 
-QCheckBox::indicator {{
-    width: 17px;
-    height: 17px;
-    border-radius: 5px;
-    border: 1px solid {c.border_strong};
-    background-color: {c.surface_alt};
-}}
-
-QCheckBox::indicator:hover {{
-    border-color: {c.accent};
-}}
-
-QCheckBox::indicator:checked {{
-    background-color: {c.accent};
-    border-color: {c.accent};
-    image: none;
+QCheckBox:disabled, QRadioButton:disabled {{
+    color: {c.text_faint};
 }}
 
 /* ---------- lists ---------- */
@@ -410,7 +455,7 @@ QListWidget#DropList {{
     min-height: 132px;
 }}
 
-QTextEdit#LogView {{
+QPlainTextEdit#LogView {{
     background-color: {c.surface_alt};
     font-family: "Cascadia Mono", "JetBrains Mono", "Consolas", monospace;
     font-size: 11px;
@@ -421,7 +466,7 @@ QTextEdit#LogView {{
 /* ---------- progress ---------- */
 
 QProgressBar {{
-    background-color: {c.surface_alt};
+    background-color: {c.border};
     border: none;
     border-radius: 6px;
     height: 8px;
@@ -528,19 +573,94 @@ QGroupBox::title {{
 """
 
 
-def apply_app_theme(app: QtWidgets.QApplication, theme: str = "dark") -> Palette:
+class AppStyle(QtWidgets.QProxyStyle):
+    """Fusion, with check boxes and radio buttons drawn in the app's colours.
+
+    A style sheet can only show a tick from an image file, so a ticked box used
+    to be a plain coloured square.
+    """
+
+    _SIZE = 18
+
+    def pixelMetric(self, metric, option=None, widget=None) -> int:  # noqa: N802
+        wanted = QtWidgets.QStyle.PixelMetric
+        if metric in (
+            wanted.PM_IndicatorWidth,
+            wanted.PM_IndicatorHeight,
+            wanted.PM_ExclusiveIndicatorWidth,
+            wanted.PM_ExclusiveIndicatorHeight,
+        ):
+            return self._SIZE
+        return super().pixelMetric(metric, option, widget)
+
+    def drawPrimitive(self, element, option, painter, widget=None) -> None:  # noqa: N802
+        kinds = QtWidgets.QStyle.PrimitiveElement
+        if element in (kinds.PE_IndicatorCheckBox, kinds.PE_IndicatorItemViewItemCheck):
+            self._indicator(option, painter, is_round=False)
+        elif element == kinds.PE_IndicatorRadioButton:
+            self._indicator(option, painter, is_round=True)
+        else:
+            super().drawPrimitive(element, option, painter, widget)
+
+    def _indicator(self, option, painter: QtGui.QPainter, *, is_round: bool) -> None:
+        flags = QtWidgets.QStyle.StateFlag
+        on = bool(option.state & flags.State_On)
+        enabled = bool(option.state & flags.State_Enabled)
+        lit = bool(option.state & (flags.State_MouseOver | flags.State_HasFocus))
+        colors = _active
+        fill = colors.accent if on else colors.surface_alt
+        edge = colors.accent_fg if lit else colors.accent if on else colors.border_strong
+        mark = colors.accent_text
+        if not enabled:
+            fill, edge, mark = colors.surface_hover, colors.border, colors.text_faint
+
+        side = min(option.rect.width(), option.rect.height(), self._SIZE) - 1
+        box = QtCore.QRectF(0, 0, side, side)
+        box.moveCenter(QtCore.QRectF(option.rect).center())
+        painter.save()
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        painter.setPen(QtGui.QPen(QtGui.QColor(edge), 1))
+        painter.setBrush(QtGui.QColor(fill))
+        if is_round:
+            painter.drawEllipse(box)
+            if on:
+                painter.setPen(QtCore.Qt.PenStyle.NoPen)
+                painter.setBrush(QtGui.QColor(mark))
+                painter.drawEllipse(box.center(), side * 0.2, side * 0.2)
+        else:
+            painter.drawRoundedRect(box, 5, 5)
+            if on:
+                pen = QtGui.QPen(QtGui.QColor(mark), 1.9)
+                pen.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
+                pen.setJoinStyle(QtCore.Qt.PenJoinStyle.RoundJoin)
+                painter.setPen(pen)
+                points = [(0.25, 0.53), (0.43, 0.70), (0.76, 0.32)]
+                painter.drawPolyline(
+                    [QtCore.QPointF(box.x() + x * side, box.y() + y * side) for x, y in points]
+                )
+        painter.restore()
+
+
+#: Qt does not keep the style alive for us.
+_style: AppStyle | None = None
+
+
+def apply_app_theme(app: QtWidgets.QApplication, theme: str = "system") -> Palette:
     """Apply a palette to the whole application and return it."""
 
-    global _active
+    global _active, _style
     colors = palette_for(theme)
     _active = colors
 
-    app.setStyle("Fusion")
+    if _style is None:
+        _style = AppStyle("Fusion")
+        app.setStyle(_style)
     app.setPalette(_qt_palette(colors))
 
     font = app.font()
+    families = QtGui.QFontDatabase.families()
     for family in ("Segoe UI Variable Text", "Segoe UI", "Inter", "Noto Sans"):
-        if family in QtGui.QFontDatabase.families():
+        if family in families:
             font.setFamily(family)
             break
     font.setPointSize(10)

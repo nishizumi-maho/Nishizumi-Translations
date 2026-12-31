@@ -5,366 +5,252 @@ UI through signals, so no worker ever touches a widget directly.
 """
 from __future__ import annotations
 
-import subprocess
+from collections.abc import Callable
 from pathlib import Path
+
+from PySide6 import QtCore
 
 from .. import video
 from ..pipeline import PipelineCallbacks, PipelineRunner
+from ..process import Cancelled
 from ..runtime.download import DownloadCancelled, Progress
 from ..runtime.manager import manager
-from ..runtime.updater import ReleaseInfo, check_for_updates, download_update
+from ..runtime.store import human_size
+from ..runtime.updater import ReleaseInfo, download_update
 from .state import FinalizeJob, PipelineJob
 
-try:  # pragma: no cover - optional dependency
-    from PySide6 import QtCore
-except Exception:  # pragma: no cover - allow import without Qt
-    QtCore = None  # type: ignore
+
+class Signals(QtCore.QObject):
+    """Everything a worker can report. Each worker uses the ones it needs."""
+
+    #: 0-100, or -1 while the end is not known.
+    progress = QtCore.Signal(int)
+    #: What is happening, and the finer print below it.
+    stage = QtCore.Signal(str)
+    detail = QtCore.Signal(str)
+    log = QtCore.Signal(str)
+    stage_started = QtCore.Signal(str)
+    stage_done = QtCore.Signal(str)
+    #: Exactly one of these three ends every worker.
+    done = QtCore.Signal(object)
+    failed = QtCore.Signal(str)
+    cancelled = QtCore.Signal()
 
 
-class WorkerSignals(QtCore.QObject if QtCore else object):  # type: ignore[misc]
-    if QtCore:  # pragma: no cover - type guarded
-        finished = QtCore.Signal()
-        failed = QtCore.Signal(str)
-        cancelled = QtCore.Signal()
-        progress = QtCore.Signal(int)
-        stage = QtCore.Signal(str)
-        detail = QtCore.Signal(str)
-        results = QtCore.Signal(list)
-        log = QtCore.Signal(str)
-        stage_started = QtCore.Signal(str)
-        stage_done = QtCore.Signal(str)
-        item_started = QtCore.Signal(str)
-        item_done = QtCore.Signal(str, list)
+#: Python has to hold on to a worker for as long as Qt runs it. Finished ones
+#: are dropped from the GUI thread, never from their own.
+_started: list[Worker] = []
 
 
-class PipelineWorker(QtCore.QRunnable if QtCore else object):  # type: ignore[misc]
-    def __init__(self, job: PipelineJob):
+class Worker(QtCore.QRunnable):
+    """One job on the thread pool. Subclasses implement :meth:`work`."""
+
+    def __init__(self) -> None:
         super().__init__()
-        self.job = job
-        self.signals = WorkerSignals()
+        self.setAutoDelete(False)
+        self.signals = Signals()
         self._cancelled = False
-        self._processes: list[subprocess.Popen] = []
-        self._runner: PipelineRunner | None = None
+        self._over = False
 
-    def run(self):  # pragma: no cover - GUI thread
+    def start(self) -> None:
+        finished = [worker for worker in _started if worker._over]
+        for worker in finished[:-4]:
+            _started.remove(worker)
+        _started.append(self)
+        QtCore.QThreadPool.globalInstance().start(self)
+
+    def cancel(self) -> None:
+        """Ask the job to stop. It reports ``cancelled`` once it has."""
+
+        self._cancelled = True
+
+    def is_cancelled(self) -> bool:
+        return self._cancelled
+
+    def work(self) -> object:
+        raise NotImplementedError
+
+    def run(self) -> None:
         try:
-            self._execute()
-            if not self._cancelled:
-                self.signals.finished.emit()
-        except Exception as exc:  # noqa: BLE001
+            result = self.work()
+        except (Cancelled, DownloadCancelled):
+            self.signals.cancelled.emit()
+        except Exception as exc:  # noqa: BLE001 - shown to the user
             if self._cancelled:
                 self.signals.cancelled.emit()
             else:
-                self.signals.failed.emit(str(exc))
+                self.signals.failed.emit(str(exc) or type(exc).__name__)
+        else:
+            self.signals.done.emit(result)
         finally:
-            self._runner = None
-            self._processes.clear()
+            self._over = True
 
-    def cancel(self):  # pragma: no cover - GUI thread
-        self._cancelled = True
-        if self._runner:
-            self._runner.cancel()
-        for proc in self._processes:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
+    def on_download(self, progress: Progress) -> None:
+        self.signals.progress.emit(progress.percent)
+        self.signals.detail.emit(format_progress(progress))
 
-    def _execute(self):  # pragma: no cover - GUI thread
-        callbacks = PipelineCallbacks(
-            on_stage_start=lambda name: self.signals.stage_started.emit(name),
-            on_stage_done=lambda name: self.signals.stage_done.emit(name),
-            on_stage_progress=self._emit_progress,
-            on_log=self.signals.log.emit,
-            on_item_start=lambda path: self.signals.item_started.emit(str(path)),
-            on_item_done=lambda path, outputs: self.signals.item_done.emit(str(path), outputs),
-            on_subprocess=self._register_process,
+
+def busy() -> bool:
+    """Whether a job is running that reads or writes models and tools."""
+
+    kinds = (PipelineWorker, FinalizeWorker, ComponentInstallWorker, RelocateWorker, UpdateDownloadWorker)
+    return any(isinstance(worker, kinds) and not worker._over for worker in _started)
+
+
+def cancel_all() -> bool:
+    """Stop every running job. True when they have all ended within a few seconds."""
+
+    for worker in _started:
+        worker.cancel()
+    return QtCore.QThreadPool.globalInstance().waitForDone(8000)
+
+
+class Task(Worker):
+    """Runs one function and hands back what it returns."""
+
+    def __init__(self, function: Callable[..., object], *arguments, **options):
+        super().__init__()
+        self._call = lambda: function(*arguments, **options)
+
+    def work(self) -> object:
+        return self._call()
+
+
+class PipelineWorker(Worker):
+    """Processes one file. ``done`` carries a :class:`~jp2subs.pipeline.JobResult`."""
+
+    def __init__(self, job: PipelineJob):
+        super().__init__()
+        self.job = job
+        self._runner = PipelineRunner(
+            PipelineCallbacks(
+                on_stage_start=self.signals.stage_started.emit,
+                on_stage_done=self.signals.stage_done.emit,
+                on_stage_progress=self._on_progress,
+                on_log=self.signals.log.emit,
+            )
         )
-        self._runner = PipelineRunner(callbacks)
-        outputs = self._runner.run(self.job)
-        self.signals.results.emit(list(outputs))
 
-    def _emit_progress(self, event):  # pragma: no cover - GUI thread
+    def cancel(self) -> None:
+        super().cancel()
+        self._runner.cancel()
+
+    def work(self) -> object:
+        return self._runner.run(self.job)
+
+    def _on_progress(self, event) -> None:
         self.signals.progress.emit(event.percent)
         self.signals.stage.emit(event.message)
         self.signals.detail.emit(event.detail or "")
 
-    def _register_process(self, proc: subprocess.Popen) -> None:  # pragma: no cover - GUI thread
-        self._processes.append(proc)
 
+class FinalizeWorker(Worker):
+    """Copies, embeds or burns subtitles. ``done`` carries the finished path."""
 
-class FinalizeWorker(QtCore.QRunnable if QtCore else object):  # type: ignore[misc]
     def __init__(self, job: FinalizeJob):
         super().__init__()
         self.job = job
-        self.signals = WorkerSignals()
-        self._cancelled = False
-        self._processes: list[subprocess.Popen] = []
 
-    def run(self):  # pragma: no cover - GUI thread
-        try:
-            self._execute()
-            if not self._cancelled:
-                self.signals.finished.emit()
-        except Exception as exc:  # noqa: BLE001
-            if self._cancelled:
-                self.signals.cancelled.emit()
-            else:
-                self.signals.failed.emit(str(exc))
-        finally:
-            self._processes.clear()
-
-    def cancel(self):  # pragma: no cover - GUI thread
-        self._cancelled = True
-        for proc in self._processes:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-
-    def _execute(self):  # pragma: no cover - GUI thread
-        if not self.job.video or not self.job.subtitle:
-            raise RuntimeError("Video or subtitle missing")
-        out_dir = self.job.out_dir or self.job.video.parent
-        self.signals.stage.emit(f"Running {self.job.mode}...")
-
-        if self.job.mode == "sidecar":
-            out = video.build_out_path(self.job.video, self.job.subtitle, out_dir, True, None, None, mode="sidecar")
-            result = video.copy_sidecar(self.job.video, self.job.subtitle, out)
-        elif self.job.mode == "softcode":
-            container = self.job.container or "mkv"
-            out = video.build_out_path(
-                self.job.video, self.job.subtitle, out_dir, True, None, container, mode="softcode"
-            )
-            result = video.run_ffmpeg_mux_soft(
-                self.job.video,
-                self.job.subtitle,
-                out,
-                container=container,
-                lang="ja",
-                register_subprocess=self._register_process,
-            )
-        else:
-            out = video.build_out_path(self.job.video, self.job.subtitle, out_dir, True, None, "mp4", mode="hardcode")
-            styles = {
-                "Fontsize": str(self.job.font_size),
-                "Bold": "1" if self.job.bold else "0",
-                "Italic": "1" if self.job.italic else "0",
-                "Outline": str(self.job.outline),
-                "Shadow": str(self.job.shadow),
-                "MarginV": str(self.job.margin_v),
-                "Alignment": str(self.job.alignment),
-                "PrimaryColour": self.job.primary_color,
-                "BorderStyle": "3" if self.job.background_enabled else "1",
-            }
-            if self.job.background_enabled:
-                styles["BackColour"] = self.job.background_color
-            result = video.run_ffmpeg_burn(
-                self.job.video,
-                self.job.subtitle,
-                out,
-                codec=self.job.codec,
-                crf=self.job.crf,
-                preset=self.job.preset,
-                font=self.job.font,
-                styles=styles,
-                register_subprocess=self._register_process,
-            )
-        self.signals.results.emit([Path(result)])
-
-    def _register_process(self, proc: subprocess.Popen) -> None:  # pragma: no cover - GUI thread
-        self._processes.append(proc)
+    def work(self) -> object:
+        job = self.job
+        targets = job.targets()
+        out = targets[0]
+        assert job.video is not None
+        if job.mode == "sidecar":
+            for subtitle, target in zip(job.subtitles, targets, strict=True):
+                video.copy_sidecar(job.video, subtitle, target)
+            return out
+        report = {
+            "on_progress": lambda share: self.signals.progress.emit(round(share * 100)),
+            "on_log": self.signals.log.emit,
+            "is_cancelled": self.is_cancelled,
+        }
+        if job.mode == "softcode":
+            tracks = [video.SubtitleTrack.from_file(path) for path in job.subtitles]
+            return video.mux(job.video, tracks, out, job.container, **report)
+        return video.run_ffmpeg_burn(
+            job.video, job.subtitles[0], out, job.codec, job.quality, job.preset, style=job.style, **report
+        )
 
 
-class DownloadSignals(QtCore.QObject if QtCore else object):  # type: ignore[misc]
-    if QtCore:  # pragma: no cover - type guarded
-        #: component key, 0-100 (or -1 for indeterminate)
-        progress = QtCore.Signal(str, int)
-        #: component key, human readable detail line
-        detail = QtCore.Signal(str, str)
-        #: component key
-        finished = QtCore.Signal(str)
-        cancelled = QtCore.Signal(str)
-        #: component key, error message
-        failed = QtCore.Signal(str, str)
-
-
-class ComponentInstallWorker(QtCore.QRunnable if QtCore else object):  # type: ignore[misc]
-    """Downloads and installs one component, from the catalog or from search."""
+class ComponentInstallWorker(Worker):
+    """Downloads a component, together with the engine it needs when that is missing."""
 
     def __init__(self, key: str, component=None):
         super().__init__()
         self.key = key
         self.component = component
-        self.signals = DownloadSignals()
-        self._cancelled = False
 
-    def cancel(self) -> None:
-        self._cancelled = True
-
-    def run(self):  # pragma: no cover - GUI thread
-        try:
+    def work(self) -> object:
+        for item in manager.needed_for(self.key, component=self.component):
+            self.signals.stage.emit(item.name)
             manager.install(
-                self.key,
-                component=self.component,
-                on_progress=self._on_progress,
-                is_cancelled=lambda: self._cancelled,
+                item.key, component=item, on_progress=self.on_download, is_cancelled=self.is_cancelled
             )
-        except DownloadCancelled:
-            self.signals.cancelled.emit(self.key)
-        except Exception as exc:  # noqa: BLE001
-            self.signals.failed.emit(self.key, str(exc))
-        else:
-            self.signals.finished.emit(self.key)
-
-    def _on_progress(self, progress: Progress) -> None:  # pragma: no cover - GUI thread
-        self.signals.progress.emit(self.key, progress.percent)
-        self.signals.detail.emit(self.key, _format_progress(progress))
+        return self.key
 
 
-class StorageSignals(QtCore.QObject if QtCore else object):  # type: ignore[misc]
-    if QtCore:  # pragma: no cover - type guarded
-        #: bytes moved, bytes total, current file
-        progress = QtCore.Signal(int, int, str)
-        #: the folder now in use
-        finished = QtCore.Signal(str)
-        failed = QtCore.Signal(str)
-
-
-class RelocateWorker(QtCore.QRunnable if QtCore else object):  # type: ignore[misc]
-    """Points the app at another folder, carrying the downloads across."""
+class RelocateWorker(Worker):
+    """Points the app at another folder, carrying the downloads across. ``done`` carries a ``Relocation``."""
 
     def __init__(self, target: Path | None, move_existing: bool = True):
         super().__init__()
         self.target = target
         self.move_existing = move_existing
-        self.signals = StorageSignals()
 
-    def run(self):  # pragma: no cover - GUI thread
-        from ..runtime import store
+    def cancel(self) -> None:
+        """Ignored: a folder that was moved halfway is worse than waiting."""
 
-        try:
-            location = store.set_data_dir(
-                self.target, move_existing=self.move_existing, on_progress=self._on_progress
-            )
-            manager.rebase()
-        except Exception as exc:  # noqa: BLE001
-            self.signals.failed.emit(str(exc))
-            return
-        self.signals.finished.emit(str(location))
+    def work(self) -> object:
+        return manager.relocate(self.target, move=self.move_existing, on_progress=self._on_moved)
 
-    def _on_progress(self, moved: int, total: int, detail: str) -> None:  # pragma: no cover - GUI thread
-        self.signals.progress.emit(moved, total, detail)
+    def _on_moved(self, moved: int, total: int, detail: str) -> None:
+        """Bytes moved, bytes in total, current file."""
+
+        self.signals.progress.emit(int(moved * 100 / total) if total else -1)
+        self.signals.detail.emit(detail)
 
 
-class SearchSignals(QtCore.QObject if QtCore else object):  # type: ignore[misc]
-    if QtCore:  # pragma: no cover - type guarded
-        #: list[SearchResult]
-        results = QtCore.Signal(list)
-        failed = QtCore.Signal(str)
-
-
-class ModelSearchWorker(QtCore.QRunnable if QtCore else object):  # type: ignore[misc]
-    """Queries Hugging Face for CTranslate2 Whisper repositories."""
+class ModelSearchWorker(Worker):
+    """Looks for Whisper models on Hugging Face. ``done`` carries the results."""
 
     def __init__(self, query: str, limit: int = 20):
         super().__init__()
         self.query = query
         self.limit = limit
-        self.signals = SearchSignals()
 
-    def run(self):  # pragma: no cover - GUI thread
+    def work(self) -> object:
         from ..runtime import search
 
-        try:
-            direct = search.inspect_repo(self.query) if "/" in self.query else None
-            if direct and direct.is_loadable:
-                results = [direct]
-                extra = [
-                    item
-                    for item in search.search_models(self.query.split("/")[-1], limit=self.limit)
-                    if item.repo_id != direct.repo_id
-                ]
-                results.extend(extra)
-            else:
-                results = search.search_models(self.query, limit=self.limit)
-        except Exception as exc:  # noqa: BLE001
-            self.signals.failed.emit(str(exc))
-            return
-        self.signals.results.emit(results)
+        direct = search.inspect_repo(self.query) if "/" in self.query else None
+        if not direct or not direct.is_loadable:
+            return search.search_models(self.query, limit=self.limit)
+        others = search.search_models(direct.name, limit=self.limit)
+        return [direct, *(item for item in others if item.repo_id != direct.repo_id)]
 
 
-class UpdateSignals(QtCore.QObject if QtCore else object):  # type: ignore[misc]
-    if QtCore:  # pragma: no cover - type guarded
-        #: emits the release when one is newer, or None
-        checked = QtCore.Signal(object)
-        failed = QtCore.Signal(str)
-        progress = QtCore.Signal(int)
-        detail = QtCore.Signal(str)
-        downloaded = QtCore.Signal(str)
+class UpdateDownloadWorker(Worker):
+    """Downloads and verifies an installer. ``done`` carries its path."""
 
-
-class UpdateCheckWorker(QtCore.QRunnable if QtCore else object):  # type: ignore[misc]
-    def __init__(self, include_prerelease: bool = False):
-        super().__init__()
-        self.include_prerelease = include_prerelease
-        self.signals = UpdateSignals()
-
-    def run(self):  # pragma: no cover - GUI thread
-        try:
-            release = check_for_updates(include_prerelease=self.include_prerelease)
-        except Exception as exc:  # noqa: BLE001
-            self.signals.failed.emit(str(exc))
-            return
-        self.signals.checked.emit(release)
-
-
-class UpdateDownloadWorker(QtCore.QRunnable if QtCore else object):  # type: ignore[misc]
     def __init__(self, release: ReleaseInfo):
         super().__init__()
         self.release = release
-        self.signals = UpdateSignals()
-        self._cancelled = False
 
-    def cancel(self) -> None:
-        self._cancelled = True
-
-    def run(self):  # pragma: no cover - GUI thread
-        try:
-            path = download_update(
-                self.release,
-                on_progress=self._on_progress,
-                is_cancelled=lambda: self._cancelled,
-            )
-        except DownloadCancelled:
-            return
-        except Exception as exc:  # noqa: BLE001
-            self.signals.failed.emit(str(exc))
-            return
-        self.signals.downloaded.emit(str(path))
-
-    def _on_progress(self, progress: Progress) -> None:  # pragma: no cover - GUI thread
-        self.signals.progress.emit(progress.percent)
-        self.signals.detail.emit(_format_progress(progress))
+    def work(self) -> object:
+        return download_update(self.release, on_progress=self.on_download, is_cancelled=self.is_cancelled)
 
 
-def _format_progress(progress: Progress) -> str:
+def format_progress(progress: Progress) -> str:
     """Turn a raw progress tick into the one-line status a user reads."""
 
-    from ..runtime.store import human_size
-
-    if progress.total and progress.downloaded:
-        parts = [f"{human_size(progress.downloaded)} of {human_size(progress.total)}"]
-        if progress.speed_bps:
-            parts.append(f"{human_size(progress.speed_bps)}/s")
-        if progress.eta_seconds and progress.eta_seconds > 1:
-            parts.append(f"{_format_eta(progress.eta_seconds)} left")
-        return " · ".join(parts)
-    return progress.detail or progress.label
+    if not (progress.total and progress.downloaded):
+        return progress.detail or progress.label
+    parts = [f"{human_size(progress.downloaded)} of {human_size(progress.total)}"]
+    if progress.speed_bps:
+        parts.append(f"{human_size(progress.speed_bps)}/s")
+    if progress.eta_seconds and progress.eta_seconds > 1:
+        parts.append(f"{_format_eta(progress.eta_seconds)} left")
+    return " · ".join(parts)
 
 
 def _format_eta(seconds: float) -> str:

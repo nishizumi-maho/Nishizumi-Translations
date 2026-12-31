@@ -12,7 +12,7 @@ from PySide6 import QtCore, QtWidgets
 
 from ..runtime import store
 from ..runtime.manager import manager
-from .workers import RelocateWorker
+from .workers import RelocateWorker, busy
 
 
 def location_summary() -> str:
@@ -26,9 +26,22 @@ def location_summary() -> str:
     return f"Components will be installed in {where} · {free} free"
 
 
+def _in_use(parent: QtWidgets.QWidget) -> bool:
+    """Say so when a job is using the folder: files that are open cannot be moved."""
+
+    if not busy():
+        return False
+    QtWidgets.QMessageBox.information(
+        parent, "Something is still running", "Wait for the job or download to finish, or cancel it first."
+    )
+    return True
+
+
 def change_location(parent: QtWidgets.QWidget) -> bool:
     """Ask for a new folder and switch to it. True when the location changed."""
 
+    if _in_use(parent):
+        return False
     forced = store.env_override()
     if forced:
         QtWidgets.QMessageBox.information(
@@ -61,11 +74,19 @@ def change_location(parent: QtWidgets.QWidget) -> bool:
     if problem:
         QtWidgets.QMessageBox.warning(parent, "Cannot use that folder", problem)
         return False
+    return _switch(parent, current, target)
 
+
+def _switch(parent: QtWidgets.QWidget, current: Path, target: Path) -> bool:
+    """Go over to *target*, with or without what is installed. False when the user thought better of it."""
+
+    if store.same_place(current, target):
+        # The same folder by another name. Nothing moves, and nothing in the
+        # "old" one may ever be called a leftover.
+        return _run_relocation(parent, target, False)
     move_existing = _ask_about_existing(parent, current, target)
     if move_existing is None:
         return False
-
     return _run_relocation(parent, target, move_existing)
 
 
@@ -73,7 +94,7 @@ def reset_location(parent: QtWidgets.QWidget) -> bool:
     """Go back to the standard per-user folder."""
 
     default = store.default_data_dir()
-    if store.data_dir() == default:
+    if store.data_dir() == default or _in_use(parent):
         return False
     answer = QtWidgets.QMessageBox.question(
         parent,
@@ -85,10 +106,11 @@ def reset_location(parent: QtWidgets.QWidget) -> bool:
     if answer != QtWidgets.QMessageBox.Yes:
         return False
 
-    move_existing = _ask_about_existing(parent, store.data_dir(), default)
-    if move_existing is None:
+    problem = store.validate_location(default)
+    if problem:
+        QtWidgets.QMessageBox.warning(parent, "Cannot use that folder", problem)
         return False
-    return _run_relocation(parent, None, move_existing)
+    return _switch(parent, store.data_dir(), default)
 
 
 # -- steps -----------------------------------------------------------------
@@ -116,7 +138,7 @@ def _tidy_target(parent: QtWidgets.QWidget, chosen: Path) -> Path | None:
 def _ask_about_existing(parent: QtWidgets.QWidget, current: Path, target: Path) -> bool | None:
     """True to move what is installed, False to leave it, None to cancel."""
 
-    used = store.dir_size(current)
+    used = manager.total_size()
     if not used:
         return False
 
@@ -141,14 +163,6 @@ def _ask_about_existing(parent: QtWidgets.QWidget, current: Path, target: Path) 
 
     clicked = box.clickedButton()
     if clicked is move_btn:
-        if free and used and free < used * 1.05:
-            QtWidgets.QMessageBox.warning(
-                parent,
-                "Not enough disk space",
-                f"Moving needs about {store.human_size(used)} but only "
-                f"{store.human_size(free)} is free on that drive.",
-            )
-            return None
         return True
     if clicked is leave_btn:
         QtWidgets.QMessageBox.information(
@@ -161,7 +175,7 @@ def _ask_about_existing(parent: QtWidgets.QWidget, current: Path, target: Path) 
     return None
 
 
-def _run_relocation(parent: QtWidgets.QWidget, target: Path | None, move_existing: bool) -> bool:
+def _run_relocation(parent: QtWidgets.QWidget, target: Path, move_existing: bool) -> bool:
     """Relocate on a worker thread while a modal progress dialog is up."""
 
     dialog = QtWidgets.QProgressDialog("Preparing...", "", 0, 100, parent)
@@ -172,39 +186,30 @@ def _run_relocation(parent: QtWidgets.QWidget, target: Path | None, move_existin
     dialog.setAutoClose(False)
     dialog.setValue(0)
 
-    outcome: dict[str, str] = {}
+    outcome: list[store.Relocation] = []
+    problems: list[str] = []
     loop = QtCore.QEventLoop(parent)
 
-    def on_progress(moved: int, total: int, detail: str) -> None:
-        if total > 0:
-            dialog.setValue(min(int(moved * 100 / total), 100))
-        dialog.setLabelText(detail or "Moving files...")
-
-    def on_finished(location: str) -> None:
-        outcome["location"] = location
+    def on_finished(done: store.Relocation) -> None:
+        outcome.append(done)
         loop.quit()
 
     def on_failed(message: str) -> None:
-        outcome["error"] = message
+        problems.append(message)
         loop.quit()
 
     worker = RelocateWorker(target, move_existing=move_existing)
-    worker.signals.progress.connect(on_progress)
-    worker.signals.finished.connect(on_finished)
+    worker.signals.progress.connect(dialog.setValue)
+    worker.signals.detail.connect(dialog.setLabelText)
+    worker.signals.done.connect(on_finished)
     worker.signals.failed.connect(on_failed)
-    QtCore.QThreadPool.globalInstance().start(worker)
+    worker.start()
     loop.exec()
     dialog.close()
 
-    if "error" in outcome:
-        QtWidgets.QMessageBox.critical(
-            parent, "Could not change the location", outcome["error"]
-        )
+    if not outcome:
+        QtWidgets.QMessageBox.critical(parent, "Could not change the location", "\n".join(problems))
         return False
-
-    QtWidgets.QMessageBox.information(
-        parent,
-        "Location updated",
-        f"Models and tools are now installed in\n{outcome.get('location', store.data_dir())}",
-    )
+    text = "\n\n".join([f"Models and tools are now installed in\n{outcome[0].location}", *outcome[0].remarks()])
+    QtWidgets.QMessageBox.information(parent, "Location updated", text)
     return True

@@ -2,41 +2,68 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  test:
-    name: Tests (Python ${{ matrix.python-version }})
+  lint:
+    name: Lint
     runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+      - name: Install
+        run: uv sync --locked --python 3.12
+      - name: Ruff
+        run: uv run --no-sync ruff check .
+
+  test:
+    name: Tests (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12"]
+        include:
+          - { os: ubuntu-latest, python: "3.12" }
+          - { os: ubuntu-latest, python: "3.14" }
+          - { os: windows-latest, python: "3.14" }
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PYTHONUTF8: "1"
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          python-version: ${{ matrix.python-version }}
+          version: "0.14.0"
 
-      - name: Install system dependencies for Qt
+      - name: Install the libraries Qt needs
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libegl1 libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 \
-            libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-xinerama0 libxcb-xfixes0 \
-            libxcb-cursor0
+          sudo apt-get install -y libegl1 libgl1 libxkbcommon-x11-0 libdbus-1-3 libfontconfig1 fonts-noto-cjk
 
-      - name: Install dependencies
+      - name: Install
+        run: uv sync --locked --all-extras --python ${{ matrix.python }}
+
+      # Downloads the pinned build and checks its hash, so this also tests the
+      # app's own installer against the real server.
+      - name: Install FFmpeg with the app itself
+        shell: bash
         run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[gui]"
-          pip install pytest
-
-      - name: Lint (syntax)
-        run: python -m compileall -q src tests
+          uv run --no-sync jp2subs components install ffmpeg
+          folder="$(uv run --no-sync jp2subs components path)"
+          program="$(find "$folder/tools/ffmpeg" -type f \( -name ffmpeg -o -name ffmpeg.exe \) | head -1)"
+          test -n "$program"
+          echo "JP2SUBS_TEST_FFMPEG=$program" >> "$GITHUB_ENV"
 
       - name: Test
-        env:
-          QT_QPA_PLATFORM: offscreen
-        run: pytest
+        run: uv run --no-sync pytest

@@ -23,17 +23,15 @@ DOCS_URL = f"{REPO_URL}#readme"
 VERSION = __version__
 
 
+APP_DESCRIPTION = (
+    "Transcribes Japanese speech with Whisper, translates it with the dialogue in view, adds romaji, "
+    "writes SRT, VTT and ASS files, and puts them into videos with FFmpeg."
+)
+CREDITS = (
+    "MIT licensed. Built with PySide6, whisper.cpp, llama.cpp, faster-whisper, SudachiPy, BudouX and FFmpeg. "
+    "Licences of everything included are in THIRD-PARTY-NOTICES."
+)
+
+
 def window_title() -> str:
     return f"{APP_NAME} {VERSION}"
-
-
-def about_text() -> str:
-    return (
-        f"{APP_NAME} {VERSION}\n\n"
-        f"{APP_TAGLINE}\n\n"
-        "Transcribes Japanese speech with Whisper, adds optional romaji, exports "
-        "SRT/VTT/ASS, and muxes or burns the result into video with FFmpeg.\n\n"
-        "Models, FFmpeg and GPU libraries are downloaded from the Components page — "
-        "no manual setup required.\n\n"
-        "MIT licensed. Built with PySide6, faster-whisper and FFmpeg."
-    )

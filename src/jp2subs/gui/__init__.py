@@ -1,14 +1,1 @@
-"""Desktop GUI package for jp2subs."""
-
-__all__ = [
-    "common",
-    "icons",
-    "main",
-    "main_window",
-    "pages",
-    "setup_dialog",
-    "state",
-    "theme",
-    "widgets",
-    "workers",
-]
+"""Desktop app for jp2subs. Start it with ``jp2subs ui`` or :func:`jp2subs.gui.main.launch`."""
