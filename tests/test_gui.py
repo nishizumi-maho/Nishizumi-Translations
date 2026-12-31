@@ -701,6 +701,28 @@ def test_a_model_that_is_repaired_is_used_again(app, radeon, page, install):
     assert load_config().defaults.model_size == "large-v3-turbo"
 
 
+def test_a_damaged_model_without_another_format_is_waited_for(app, page, install):
+    folder = install("model:ja-760m")
+    page._keep_model("ja-760m")
+    page.reload_config()
+    assert page.model_combo.currentData() == "ja-760m"
+
+    (folder / "model.bin").write_bytes(b"0")  # cut short
+    page.refresh_components()
+    assert page.model_combo.currentData() == "small" and "cannot run at the moment" in page.model_hint.text()
+    page._remember()
+    assert load_config().defaults.model_size == "ja-760m"
+    install("model:ja-760m")
+    page.refresh_components()
+    assert page.model_combo.currentData() == "ja-760m"
+
+    # Taken off on purpose: the other one is the choice from now on.
+    manager_module.manager.uninstall("model:ja-760m")
+    page.refresh_components()
+    page._remember()
+    assert load_config().defaults.model_size == "small"
+
+
 def test_the_usual_setting_stays_on_the_card(app, radeon, page, install):
     for key in ("engine:ggml", "ggml:large-v3-turbo"):
         install(key)

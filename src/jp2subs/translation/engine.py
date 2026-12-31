@@ -11,7 +11,7 @@ from ..progress import ProgressEvent, stage_percent
 from ..runtime import catalog, store
 from ..runtime.manager import manager
 from . import presets
-from .base import CancelCheck, Cancelled, Context, Provider, TranslationError, parse_glossary
+from .base import CancelCheck, Cancelled, Context, Provider, TranslationError, bare, parse_glossary
 from .languages import Language, resolve_many
 from .memory import Memory
 from .providers import DeepLProvider, LocalProvider, OfflineProvider, OpenAICompatibleProvider
@@ -199,7 +199,8 @@ def translate_document(
 
     A language gets into the document when it is finished. Until then its lines
     are in *memory*, and lines that are in there already, made in the same way,
-    are not translated a second time unless they are wanted *again*.
+    are not translated a second time unless they are wanted *again*. What
+    somebody corrected in the document by hand stays as it is, too.
     """
 
     languages = _as_languages(target_langs)
@@ -210,6 +211,7 @@ def translate_document(
 
     log = on_log or (lambda _line: None)
     memory = memory if memory is not None else Memory()
+    memory.learn(doc)
     if glossary is None or synopsis is None:
         from ..config import load_config
 
@@ -223,10 +225,10 @@ def translate_document(
     mark = _mark(worker, doc, terms, synopsis)
     jobs = []
     for language in languages:
-        track = memory.track(language.code, mark)
-        if again:
-            track.clear()
-        texts = [track.find(segment) for segment in doc.segments]
+        track = memory.track(language.code, mark, again=again)
+        if again:  # what the document has is not to be taken for corrections from now on
+            doc.meta.translated.pop(language.code, None)
+        texts = memory.known(language.code, doc.segments)
         known = sum(text is not None for text in texts)
         if known:
             log(f"{known} of {len(texts)} lines are in {language.name} already, from an earlier run.")
@@ -280,6 +282,7 @@ def translate_document(
                     )
             for segment, text in zip(doc.segments, texts, strict=True):
                 segment.translations[language.code] = text or ""
+            doc.meta.translated[language.code] = mark
             _report_gaps(doc, language, log)
     finally:
         if provider is None:
@@ -293,8 +296,8 @@ def translate_document(
 def _mark(worker: Provider, doc: MasterDocument, terms: Sequence[tuple[str, str]], synopsis: str) -> str:
     """Stands for everything that makes one translation of this file differ from another."""
 
-    text = "".join("".join(segment.ja_raw.split()) for segment in doc.segments)
-    names = [pair for pair in terms if pair[0] in text]
+    text = "".join(bare(segment.ja_raw) for segment in doc.segments)
+    names = [pair for pair in terms if bare(pair[0]) in text]
     recipe = worker.recipe(names, synopsis) if hasattr(worker, "recipe") else (worker.name, names, synopsis)
     # The number changes when the prompts do and old translations should not be kept.
     return hashlib.sha256(json.dumps([1, *recipe], ensure_ascii=False).encode("utf-8")).hexdigest()[:16]

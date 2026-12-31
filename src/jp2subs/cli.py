@@ -224,7 +224,7 @@ def _run_jobs(jobs: Sequence[PipelineJob], *, verbose: bool = False) -> list[Job
             runner = PipelineRunner(PipelineCallbacks(on_stage_progress=update, on_log=log))
             results += runner.run_all([job])
         _report(results[-1])
-        if job.translate_again and results[-1].problems:
+        if job.translate_again and results[-1].renewed and results[-1].problems:
             _mention(_WITHOUT_AGAIN)
     return results
 
@@ -475,7 +475,12 @@ def translate(
     names = ", ".join(language.name for language in targets)
     console.print(f"Translating {len(doc.segments)} line(s) into {names} with [bold]{escape(chosen)}[/bold]")
     memory = Memory(master.parent / io.TRANSLATIONS_NAME)
-    keep = io.now_and_then(memory.save)
+    if again:  # noted first, so that no old text is taken for a correction of a new one
+        memory.learn(doc)
+        for language in targets:
+            doc.meta.translated.pop(language.code, None)
+        io.save_master(doc, master)
+    keep = io.now_and_then(lambda: memory.keep(_mention))
     try:
         with _progress("Translating") as update:
 
@@ -495,17 +500,18 @@ def translate(
                 on_log=lambda line: console.print(line, style="dim", markup=False, highlight=False),
             )
     except Exception:
-        for language in targets:
-            lines = memory.count(language.code, doc.segments)
-            if 0 < lines < len(doc.segments):
-                _mention(f"{language.name}: {lines} of {len(doc.segments)} lines are done. Run it again and it continues from there.")
-        if again:
-            _mention(_WITHOUT_AGAIN)
+        lines = {language.name: memory.count(language.code, doc.segments) for language in targets}
+        if any(lines.values()) and memory.keep(_mention):
+            for name, count in lines.items():
+                if 0 < count < len(doc.segments):
+                    _mention(f"{name}: {count} of {len(doc.segments)} lines are done. Run it again and it continues from there.")
+            if again:
+                _mention(_WITHOUT_AGAIN)
         raise
     finally:
-        # Keeps the languages and lines that did arrive before a failure.
+        # Keeps the lines and languages that did arrive before a failure.
+        memory.keep(_mention)
         io.save_master(doc, master)
-        memory.save()
 
     kind = _format(fmt)
     folder = workdir or master.parent

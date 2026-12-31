@@ -97,6 +97,8 @@ class JobResult:
     problems: list[str] = field(default_factory=list)
     #: Things that are fine but should not go unnoticed.
     remarks: list[str] = field(default_factory=list)
+    #: What is saved was made in this run, so the next one can go on from it.
+    renewed: bool = False
 
 
 @dataclass
@@ -119,6 +121,7 @@ def _carry_over(earlier: MasterDocument, doc: MasterDocument) -> None:
     ):
         for old, new in pairs:
             new.translations.update(old.translations)
+        doc.meta.translated.update(earlier.meta.translated)
 
 
 class PipelineRunner:
@@ -189,12 +192,18 @@ class PipelineRunner:
         # Asked before listening, which replaces the transcript that helps to tell.
         earlier = io_mod.earlier_run(workdir) if made_from(workdir, source) else None
         transcript = self._listen(job, source, workdir)
+        result.renewed = not job.languages
         doc = cues.build_document(
             transcript, source=str(source.absolute()), layout=cues.Layout(line=job.line_length, lines=job.max_lines)
         )
         if earlier:
             doc.meta.written = earlier.meta.written
             _carry_over(earlier, doc)
+            self._keep_corrections(earlier, workdir)
+        if job.translate_again:
+            # Before anything is saved: an old text is no correction of a new one.
+            for code in self._codes(job):
+                doc.meta.translated.pop(code, None)
         if not doc.segments:
             result.problems.append("No speech was found in this file.")
         io_mod.save_master(doc, master_path)
@@ -219,6 +228,27 @@ class PipelineRunner:
             self._log(f"{len(result.notes)} line(s) worth checking:")
             for item in result.notes[:50]:
                 self._log(f"  {format_clock(item.start)}  {item.ja_raw}  ({item.note})")
+
+    @staticmethod
+    def _codes(job: PipelineJob) -> list[str]:
+        from .translation import resolve_many
+
+        return [language.code for language in resolve_many(job.languages)]
+
+    def _keep_corrections(self, earlier: MasterDocument, workdir: Path) -> None:
+        """Note the translations somebody corrected in master.json, which is about to be written anew."""
+
+        if not earlier.meta.translated:
+            return
+        from .translation import Memory
+
+        try:
+            memory = Memory(workdir / io_mod.TRANSLATIONS_NAME)
+        except OSError as exc:
+            self._log(f"{io_mod.TRANSLATIONS_NAME} could not be read: {message_text(exc)}")
+            return
+        memory.learn(earlier)
+        memory.keep(self._log)
 
     def _listen(self, job: PipelineJob, source: Path, workdir: Path) -> Transcript:
         """The transcript: the saved one when it still applies, else a fresh one."""
@@ -327,8 +357,9 @@ class PipelineRunner:
         except Exception as exc:  # noqa: BLE001 - the Japanese subtitles are already safe
             self._problem(result, f"The subtitles were not translated. {exc}")
             return []
+        result.renewed = True
         done: list[str] = []
-        keep = io_mod.now_and_then(lambda: self._save(memory))
+        keep = io_mod.now_and_then(lambda: memory.keep(self._log))
 
         def report(event: ProgressEvent, number: int) -> None:
             self._emit_progress(self._share(event, number, len(languages)))
@@ -356,21 +387,15 @@ class PipelineRunner:
                         raise Cancelled from exc
                     text = f"Could not translate to {language.name}. {sentence(exc)}"
                     lines = memory.count(language.code, doc.segments)
-                    if lines:
+                    if lines and memory.keep(self._log):
                         text += f" {lines} of {len(doc.segments)} lines are done. Start again and it continues from there."
                     self._problem(result, text)
                 else:
                     done.append(language.code)
         finally:
             provider.close()
-            self._save(memory)  # also when it was stopped: these lines cost time or money
+            memory.keep(self._log)  # also when it was stopped: these lines cost time or money
         return done
-
-    def _save(self, memory) -> None:
-        try:
-            memory.save()
-        except OSError as exc:  # no reason to lose the subtitles as well
-            self._log(f"{io_mod.TRANSLATIONS_NAME} could not be saved: {message_text(exc)}")
 
     def _problem(self, result: JobResult, text: str) -> None:
         result.problems.append(text)

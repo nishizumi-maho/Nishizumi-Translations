@@ -186,7 +186,7 @@ def test_translate_saves_while_it_works(tmp_path, monkeypatch):
     assert len(seen) == 4
 
     # A line that was corrected, and a service that gives up.
-    path.write_text(path.read_text("utf-8").replace("行3", "直した行"), encoding="utf-8")
+    path.write_text(path.read_text("utf-8").replace('"ja_raw": "行3"', '"ja_raw": "直した行"'), encoding="utf-8")
     _run("translate", str(path), "--to", "en")
     assert len(seen) == 5 and "EN 直した行" in (tmp_path / "subs_en.srt").read_text("utf-8")
     broken.append(True)
@@ -301,11 +301,46 @@ def test_a_run_that_starts_over_every_time_never_ends(monkeypatch, tmp_path):
             pass
 
         def run_all(self, queue):
-            return [JobResult(job.source, job.workdir, problems=["5 of 8 lines are done."]) for job in queue]
+            return [JobResult(job.source, job.workdir, problems=["It broke off."], renewed=renewed) for job in queue]
 
     monkeypatch.setattr(cli, "PipelineRunner", Broken)
+    renewed = True
     assert "Leave --again out next time" in _run("run", str(source), "--to", "en", "--again").output
     assert "--again" not in _run("run", str(source), "--to", "en").output
+    # It never got as far as making anything new. Without --again it would take the old for the new.
+    renewed = False
+    assert "--again" not in _run("run", str(source), "--to", "en", "--again").output
+
+
+def test_a_translation_that_never_began_is_not_continued(tmp_path, monkeypatch):
+    path = tmp_path / "master.json"
+    save_master(MasterDocument(Meta(source="a.mkv"), [Segment(1, 0, 2, "お茶です。")]), path)
+
+    def missing(*_args, **_kw):
+        raise RuntimeError("The AI translator is not installed.")
+
+    monkeypatch.setattr("jp2subs.translation.engine.build_provider", missing)
+    assert "--again" not in _run("translate", str(path), "--to", "en", "--again").output
+
+
+def test_translate_writes_the_subtitles_even_when_the_lines_cannot_be_kept(tmp_path, monkeypatch):
+    path = tmp_path / "master.json"
+    save_master(MasterDocument(Meta(source="a.mkv"), [Segment(1, 0, 2, "お茶です。")]), path)
+    monkeypatch.setattr("jp2subs.translation.engine.build_provider", lambda *_args, **_kw: Tea())
+    monkeypatch.setattr("jp2subs.translation.Memory.save", lambda self: (_ for _ in ()).throw(PermissionError(13, "in use")))
+    result = _run("translate", str(path), "--to", "en")
+    assert result.exit_code == 0 and "translations.json could not be saved" in result.output.replace("\n", " ")
+    assert "Tea." in (tmp_path / "subs_en.srt").read_text("utf-8")
+
+
+class Tea:
+    name, batch_size = "tea", 20
+
+    def translate(self, wanted, target, **_):
+        return ["Tea."] * len(wanted)
+
+    def close(self):
+        pass
 
 
 def test_the_report_is_safe_to_share(monkeypatch, tmp_path):

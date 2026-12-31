@@ -153,7 +153,7 @@ The app connects to GitHub for updates, FFmpeg and the engine (evermeet.cx for F
 - `jp2subs doctor`, or **About → Copy a report for bug reports**, tells what is there and what is missing. The report leaves out names, keys and file names.
 - **It runs on the processor although there is a graphics card.** Update the graphics driver, then look at the log of the run: it says why the card was not used.
 - **Text appears where nobody speaks.** Keep **Skip long stretches without speech** on, and look at the lines worth checking.
-- **Names come out wrong.** Add them under **Names and context** and run the file again; only the translation is repeated.
+- **Names come out wrong.** Add them under **Names and context** and run the file again; only the translation is repeated. DeepL is not told names, the AI translators are.
 
 ## Building
 
@@ -189,7 +189,7 @@ The tests use no network, no model and no graphics card. A few run FFmpeg on one
 - `src/jp2subs/gui/`: theme, shared widgets, one module per page
 - `installer/`, `build_executable.py`: packaging
 
-Each run leaves a `master.json` with every line, its times, romaji and finished translations. See [the example](examples/master.sample.json). `transcript.json` and `translations.json` next to it are what the next run of the same file starts from.
+Each run leaves a `master.json` with every line, its times, romaji and finished translations. See [the example](examples/master.sample.json). `transcript.json` and `translations.json` next to it are what the next run of the same file starts from. A translation you correct in `master.json` stays corrected, until you choose **Translate again**.
 
 ## License
 

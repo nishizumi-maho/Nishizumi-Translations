@@ -258,6 +258,95 @@ def test_only_lines_that_are_different_are_sent():
     assert sum(len(lines) for lines, _context in again.calls) == 10
 
 
+def test_what_somebody_corrected_stays_as_it_is(tmp_path):
+    doc, path = _doc(4), tmp_path / "translations.json"
+    options = {"glossary": "", "synopsis": ""}
+
+    def start(name="echo", **more):
+        """As another run does: with the document and the file, and nothing else."""
+
+        echo, memory = Echo(), Memory(path)
+        echo.name = name
+        translate_document(doc, ["en"], provider=echo, memory=memory, **options, **more)
+        memory.save()
+        return [item.translations["en"] for item in doc.segments], sum(len(lines) for lines, _context in echo.calls)
+
+    start()
+    doc.segments[1].translations["en"] = "By hand"
+    doc.segments[2].translations["en"] = ""  # nobody says this
+    doc.segments[3].ja_raw = "直した行"  # heard wrongly, so the old translation is no use
+    texts, sent = start()
+    assert texts == ["en:行1", "By hand", "", "en:直した行"] and sent == 1
+    # Better than what another translator makes of it, too.
+    texts, sent = start("other")
+    assert texts == ["en:行1", "By hand", "", "en:直した行"] and sent == 2
+    doc.segments[1].translations["en"] = "Once more"
+    assert start("other")[0][1] == "Once more"
+    # Both corrected at once.
+    doc.segments[0].ja_raw, doc.segments[0].translations["en"] = "別の行", "Another line"
+    assert start("other") == (["Another line", "Once more", "", "en:直した行"], 0)
+    # Only starting over makes it all anew.
+    assert start("other", again=True) == ([f"en:{item.ja_raw}" for item in doc.segments], 4)
+    assert start("other")[1] == 0
+
+    # When only the document is left, nothing is paid for again.
+    path.unlink()
+    assert start("other") == ([f"en:{item.ja_raw}" for item in doc.segments], 0)
+
+
+def test_an_old_text_is_no_correction_of_a_new_one():
+    doc, memory = _doc(6), Memory()
+    options = {"glossary": "", "synopsis": "", "memory": memory}
+    translate_document(doc, ["en"], provider=Echo(), **options)
+
+    class Tired(Echo):
+        def translate(self, wanted, target, **_):
+            if self.calls:
+                raise TranslationError("gone")
+            self.calls.append(wanted)
+            return [f"new {line}" for line in wanted]
+
+    with pytest.raises(TranslationError):
+        translate_document(doc, ["en"], provider=Tired(), again=True, **options)
+    assert doc.segments[0].translations["en"] == "en:行1"  # the finished one stays until there is another
+    translate_document(doc, ["en"], provider=Echo(), **options)
+    assert [item.translations["en"] for item in doc.segments[:3]] == ["new 行1", "new 行2", "en:行3"]
+
+
+def test_two_windows_at_the_same_video(tmp_path):
+    path, line, other = tmp_path / "translations.json", Segment(1, 0.0, 1.0, "はい"), Segment(2, 5.0, 6.0, "いいえ")
+    first, second = Memory(path), Memory(path)
+    first.track("en", "mark").add(line, "Yes")
+    second.track("es", "mark").add(line, "Sí")
+    second.track("en", "mark").add(other, "No")
+    first.save()
+    second.save()
+    assert Memory(path).track("en", "mark").rows() == [(0.0, "はい", "Yes"), (5.0, "いいえ", "No")]
+    assert Memory(path).track("es", "mark").find(line) == "Sí"
+    # Starting over does not bring back what the file still has.
+    first.track("en", "mark", again=True).add(line, "Yeah")
+    first.save()
+    assert Memory(path).track("en", "mark").rows() == [(0.0, "はい", "Yeah")]
+    # What is used is the latest, also when nothing is new in it.
+    for number in range(5):
+        memory = Memory(path)
+        memory.track("en", "mark")
+        memory.save()
+        memory = Memory(path)
+        memory.track("en", f"mark{number}").add(line, str(number))
+        memory.save()
+    assert Memory(path).track("en", "mark").find(line) == "Yeah"
+
+
+def test_names_are_found_with_or_without_a_space():
+    doc = MasterDocument(Meta(source=""), [Segment(1, 0, 1, "ジョン スミスです。")])
+    chat = OpenAICompatibleProvider("key", model="m")
+    marks = {engine._mark(chat, doc, parse_glossary(names), "") for names in ("", "ジョン スミス = John", "ジョンスミス = John")}
+    assert len(marks) == 3
+    for name in ("ジョン スミス", "ジョンスミス"):
+        assert Context(glossary=((name, "John"),)).terms_for(["ジョン スミスです。"]) == [(name, "John")]
+
+
 def test_a_translation_is_made_anew_when_its_recipe_changes(tmp_path):
     doc = _doc(3)
 

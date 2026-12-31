@@ -175,6 +175,9 @@ class Meta:
     #: Checksums of the subtitle files made so far, by name. They tell a file
     #: that is still as it was written from one that somebody has corrected.
     written: dict[str, str] = field(default_factory=dict)
+    #: Which track of translations.json each finished translation came from. A
+    #: text that is not in there was corrected here by hand.
+    translated: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -217,6 +220,7 @@ class MasterDocument:
             tool_versions=meta.get("tool_versions", {}),
             settings=meta.get("settings", {}),
             written=dict(meta.get("written") or {}),
+            translated=dict(meta.get("translated") or {}),
         )
         segments = []
         for seg in data.get("segments", []):

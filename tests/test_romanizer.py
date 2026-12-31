@@ -44,6 +44,7 @@ CASES = {
     "それじゃない。それじゃ、また": "sore ja nai. soreja, mata",
     "するといいよ。すると、彼が": "suru to ii yo. suruto, kare ga",
     "すると約束した。すると突然": "suru to yakusoku shita. suruto totsuzen",
+    "すると電話が鳴った。すると爆発した": "suruto denwa ga natta. suruto bakuhatsu shita",
     "どうしてないの？どうしてたの？": "doushite nai no? dou shiteta no?",
     "黙れだって？": "damare datte?",
     "何言ってるの？何だと、何人いる": "nani itteru no? nan da to, nannin iru",
@@ -68,6 +69,8 @@ CASES = {
     "あっ、ごめんなさいっ": "a, gomen nasai",
     "えっ本当？あっという間に": "e hontou? atto iu ma ni",
     "うっそ！さっむ！えっやだ": "usso! sammu! e ya da",
+    "うっまい！うっわー！ひっさしぶり！": "ummai! uwwaa! hissashiburi!",
+    "えっでも、あっわかった、えってなに": "e demo, a wakatta, ette nani",
     # Marks, Latin letters and names.
     "「待て」と彼は言った": '"mate" to kare wa itta',
     "田中さんと山田先輩が来たよ": "Tanaka-san to Yamada senpai ga kita yo",
@@ -104,6 +107,9 @@ def test_the_glossary_spells_names_no_dictionary_knows():
         ("なのはちゃん、来て", ("なのは", "Nanoha"), "Nanoha-chan, kite"),
         ("また来るかな", ("るか", "Ruka"), "mata kuru ka na"),
         ("絶対に許さない", ("さな", "Sana"), "zettai ni yurusanai"),
+        ("そんなことはない", ("ことは", "Kotoha"), "sonna koto wa nai"),
+        ("雨が降ってくるみたいだ", ("くるみ", "Kurumi"), "ame ga futte kuru mitai da"),
+        ("俺がくるみを守る", ("くるみ", "Kurumi"), "ore ga Kurumi o mamoru"),
         # Hidden between words that are split in the wrong place around it.
         ("俺がるかを守る", ("るか", "Ruka"), "ore ga Ruka o mamoru"),
         ("田中るかは強い", ("るか", "Ruka"), "Tanaka Ruka wa tsuyoi"),

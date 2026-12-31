@@ -439,8 +439,10 @@ class TranscribePage(ScrollPage):
             combo.select(manager.default_model())
         self._last_model = combo.currentIndex()
         # Only what somebody chose for certain. The bare names of version 2 stand
-        # for either format, and are shown in the one that runs.
-        chosen = str(wanted).startswith("ggml:") or own_path(str(wanted))
+        # for either format, and are shown in the one that runs, if one does.
+        status = manager.model_status(str(wanted))
+        broken = own is None and status is not None and status.damaged
+        chosen = str(wanted).startswith("ggml:") or own_path(str(wanted)) or broken
         self._waiting_for = str(wanted) if chosen and combo.currentData() != wanted else ""
         combo.blockSignals(False)
         self._update_model_hint()
@@ -452,11 +454,11 @@ class TranscribePage(ScrollPage):
         if name and own_path(self._waiting_for):
             reason = "cannot run on this system" if manager.speech_model(self._waiting_for) else "is not there any more"
             text = f"{self._waiting_for} {reason}, so this one is used instead."
-        status = manager.status(self._waiting_for) if self._waiting_for else None
+        status = manager.model_status(self._waiting_for)
         if name and status and (status.installed or status.damaged):
             text = (
-                f"{status.component.name} for graphics cards cannot run at the moment, so this one is used instead. "
-                "The Components page says what is missing."
+                f"{status.component.name} ({status.component.engine_label}) cannot run at the moment, "
+                "so this one is used instead. The Components page says what is missing."
             )
         self.model_hint.setText(text)
         self.model_hint.setVisible(bool(text))

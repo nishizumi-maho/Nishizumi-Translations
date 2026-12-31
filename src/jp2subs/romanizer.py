@@ -129,10 +129,13 @@ _READINGS = {
     "なんで": "ナンデ", "なんでも": "ナンデモ", "何でも": "ナンデモ", "いつも": "イツモ", "いつでも": "イツデモ",
     "どこでも": "ドコデモ", "だれでも": "ダレデモ", "誰でも": "ダレデモ", "どうでも": "ドウデモ",
     # Shouted, and then the dictionary finds an interjection and a rest.
-    "おっけー": "オッケー", "うっそ": "ウッソ", "うっま": "ウッマ", "うっめえ": "ウッメエ", "うっめー": "ウッメー", "うっざい": "ウッザイ",
+    "おっけー": "オッケー", "うっそ": "ウッソ", "うっま": "ウッマ", "うっまー": "ウッマー", "うっめえ": "ウッメエ", "うっめー": "ウッメー", "うっざい": "ウッザイ",
     "あっぶね": "アッブネ", "あっぶねえ": "アッブネエ", "あっぶない": "アッブナイ", "おっそい": "オッソイ", "さっむ": "サッム", "ねっむ": "ネッム", "ねっむい": "ネッムイ",
     "はっやい": "ハッヤイ", "むっずい": "ムッズイ", "いやっほー": "イヤッホー", "ひゃっほー": "ヒャッホー", "ひゃっはー": "ヒャッハー",
-    "うっほー": "ウッホー",
+    "うっほー": "ウッホー", "あっぶな": "アッブナ", "あっぶなー": "アッブナー", "あっぶねー": "アッブネー", "えっぐい": "エッグイ", "えっへへ": "エッヘヘ",
+    "やっふー": "ヤッフー", "いやっふー": "イヤッフー", "きゃっほー": "キャッホー", "ぷっはー": "プッハー", "なっさけない": "ナッサケナイ",
+    "なっさけねえ": "ナッサケネエ", "うっざー": "ウッザー", "おっそー": "オッソー", "はっずい": "ハッズイ", "よっわー": "ヨッワー",
+    "ひっさしぶり": "ヒッサシブリ",
     "何人": "ナンニン", "何時": "ナンジ", "何様": "ナニサマ", "何気": "ナニゲ", "女学園": "ジョガクエン", "女学院": "ジョガクイン",
 }  # fmt: skip
 #: The same, but only where a sentence or a clause begins.
@@ -222,9 +225,10 @@ def _with_stand_ins(text: str, names: dict[str, str]) -> tuple[str, dict[int, st
     return out + text[position:], places
 
 
-#: In the dictionary's own measure of how unlikely a sentence is. Tried on 80
-#: names in 46 sentences each: anything from 3000 to 4000 does about as well.
-_MUCH_WORSE = 3500
+#: How much more unlikely a sentence may become, in the dictionary's own measure,
+#: when a name takes the place of these letters: with a word of its own that
+#: begins there, and otherwise. Found by trying 189 names in 86 sentences each.
+_MUCH_WORSE = {True: 5500, False: 4500}
 
 
 def _is_the_name(text: str, start: int, end: int, words) -> bool:
@@ -238,16 +242,17 @@ def _is_the_name(text: str, start: int, end: int, words) -> bool:
         # レイ is not in プレイヤー, but who calls ルフィー！ does mean ルフィ.
         return not _is_katakana(text[start - 1 : start]) and not re.match("ー*[ァ-ヺ]", text[end:])
     if all("ぁ" <= ch <= "ゖ" or ch == "ー" for ch in text[start:end]):
-        # はな is not in それはない. A name that no dictionary knows is split
-        # anywhere, so where the words begin says little.
-        at = next(word for word in words if word.begin() <= start < word.end())
+        # はな is not in それはない, nor ことは in そんなことはない. A name that no
+        # dictionary knows is split anywhere, so where words begin says little,
+        # except at the start of a clause.
+        at = next((word for word in words if word.begin() == start), None)
         before = next((word for word in words if word.end() == start), None)
-        clause = before is None or before.part_of_speech()[0] in ("補助記号", "空白")
-        if at.begin() == start and (clause or at.part_of_speech()[0] not in ("助詞", "助動詞")):
+        if at and (before is None or before.part_of_speech()[0] in ("補助記号", "空白")):
             return True
         # Does the sentence read about as well with a name every dictionary has?
         split = _dictionary().tokenizer().tokenize
-        return split(f"{text[:start]}花子{text[end:]}").get_internal_cost() - split(text).get_internal_cost() <= _MUCH_WORSE
+        worse = split(f"{text[:start]}花子{text[end:]}").get_internal_cost() - split(text).get_internal_cost()
+        return worse <= _MUCH_WORSE[at is not None and at.part_of_speech()[0] not in ("助詞", "助動詞")]
     return True
 
 
@@ -322,7 +327,7 @@ def _corrected(tokens: list[_Token]) -> list[_Token]:
     while index < len(tokens):
         for end in range(min(len(tokens), index + _LONGEST_READING), index, -1):
             surface = "".join(token.surface for token in tokens[index:end])
-            opening = index == 0 or tokens[index - 1].is_a("補助記号", "空白")
+            opening = index == 0 or tokens[index - 1].is_a("補助記号", "空白", "感動詞")
             reading = _READINGS.get(surface) or (_OPENINGS.get(surface) if opening else None)
             if surface == "十分" and _is_ten_minutes(tokens, index, end):
                 reading = "ジュップン"
@@ -344,6 +349,13 @@ def _corrected(tokens: list[_Token]) -> list[_Token]:
     return out
 
 
+#: What somebody does with words or in the mind: to promise to do something.
+_SAID_OR_THOUGHT = frozenset(
+    ("約束", "宣言", "断言", "明言", "公言", "主張", "決心", "決意", "誓約", "予告", "予想", "予測", "推測", "想像", "仮定", "判断", "期待",
+     "確信", "勘違い", "誤解")
+)  # fmt: skip
+
+
 def _is_the_expression(surface: str, tokens: list[_Token], start: int, end: int) -> bool:
     """Whether the words there are the expression, and not others that happen to be next to each other."""
 
@@ -358,8 +370,10 @@ def _is_the_expression(surface: str, tokens: list[_Token], start: int, end: int)
         return tokens[end - 1].is_a("助詞")  # dou shitemasu, sore ja nai
     if surface == "それなら":
         return after is None or after.surface != "ば"  # sore naraba
-    if surface == "すると":  # suru to ii yo
-        return after is None or not after.is_a("動詞", "形容詞", "助詞", "助動詞") and after.pos[2:3] != ("サ変可能",)
+    if surface == "すると":  # suru to ii yo, suru to yakusoku shita; but suruto bakuhatsu shita
+        then = tokens[end + 1] if end + 1 < len(tokens) else None
+        said = after is not None and after.surface in _SAID_OR_THOUGHT and then is not None and then.is_a("動詞")
+        return after is None or not (said or after.is_a("動詞", "形容詞", "助詞", "助動詞"))
     return True
 
 
@@ -637,6 +651,22 @@ _MARKS = {
 _ENDS_OF_SHOUTS = frozenset("かきくけこさしすせそたちつてとはひふへほまみむめもらりるれろがぎぐげござじずぜぞだでどばびぶべぼぱぴぷぺぽ")
 
 
+def _clings_to_a_cry(token: _Token, cry: _Token) -> bool:
+    """Whether something after えっ or うっ is one word with it: *atto iu ma ni*, *umma*, *ummai*."""
+
+    if token.is_a("助詞"):
+        return token.surface not in ("で", "なんか", "なんて", "か", "が", "の", "に", "は")
+    if token.surface in _ENDS_OF_SHOUTS:
+        return True
+    if to_katakana(token.surface[:1]) in "アイウエオナニヌネノ" or not _is_kana(token.surface):
+        return False
+    # A small っ can be put into any word to shout it. After えっ and あっ it is
+    # more often a word of its own: あっわかった is not from あわい.
+    whole = _dictionary().tokenizer().tokenize(cry.surface.rstrip("っッ") + token.surface)
+    kinds = ("感動詞",) if cry.surface in ("えっ", "あっ") else ("感動詞", "形容詞")
+    return len(whole) == 1 and not whole[0].is_oov() and whole[0].part_of_speech()[0] in kinds
+
+
 def _words(tokens: list[_Token]) -> list[_Word]:
     """Attach endings and suffixes to the words they belong to."""
 
@@ -663,11 +693,9 @@ def _words(tokens: list[_Token]) -> list[_Word]:
         last = words[-1] if words and not words[-1].mark else None
         attach = last is not None and previous is not None and (glue or _belongs(previous, token, last))
         if attach and glue:
-            # えっ is a word, unlike the すっ of すっごい. Only a particle clings
-            # to it, atto iu ma ni, and what is no word by itself: umma.
+            # えっ is a word, unlike the すっ of すっごい, and few things cling to it.
             name = token.literal and token.is_a("名詞") and token.pos[1] == "固有名詞"
-            clings = token.is_a("助詞") or token.surface in _ENDS_OF_SHOUTS
-            attach = not name and (clings or not previous.is_a("感動詞"))
+            attach = not name and (not previous.is_a("感動詞") or _clings_to_a_cry(token, previous))
         if token.is_a("接尾辞") and last is not None and token.kana in _HONORIFICS and previous is not None:
             last.text, last.kana = last.text + kana_to_romaji(last.kana) + "-", ""
             attach = True

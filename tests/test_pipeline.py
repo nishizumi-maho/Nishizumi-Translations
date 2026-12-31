@@ -218,6 +218,41 @@ def test_starting_over_is_about_the_languages_that_are_asked_for(stub, media, tm
     assert set(io.load_master(work / "master.json").segments[0].translations) == {"en", "es"}
 
 
+def test_corrections_in_the_document_survive_the_next_run(media, talk, tmp_path, monkeypatch):
+    talk(3)
+    source, work, service = media("ep1.mp3"), tmp_path / "w", Quota(99)
+    _use(monkeypatch, service)
+    _english({source: work})
+    doc = io.load_master(work / "master.json")
+    doc.segments[1].translations["en"] = "Corrected by hand"
+    io.save_master(doc, work / "master.json")
+
+    def subtitles():
+        return (work / "subs_en.srt").read_text("utf-8")
+
+    # Also when a run in between has nothing to do with it.
+    PipelineRunner().run(_job(source, work))
+    assert io.load_master(work / "master.json").segments[1].translations["en"] == "Corrected by hand"
+    PipelineRunner().run(_job(source, work, translate=True, target_languages=["en", "es"]))
+    assert "Corrected by hand" in subtitles() and len([line for line in service.sent if line.startswith("en")]) == 3
+    [result] = _english({source: work}, translate_again=True)
+    assert "Corrected by hand" not in subtitles() and result.renewed
+
+
+def test_starting_over_that_breaks_off_does_not_bring_the_old_text_back(media, talk, tmp_path, monkeypatch):
+    talk(4)
+    source, work, first, second = media("ep1.mp3"), tmp_path / "w", Quota(99), Quota(2)
+    _use(monkeypatch, first)
+    _english({source: work})
+    first.name = second.name = "quota"
+    second.translate = lambda lines, target, real=second.translate, **more: [f"new {text}" for text in real(lines, target, **more)]
+    _use(monkeypatch, second)
+    assert _english({source: work}, translate_again=True)[0].problems
+    second.next_day()
+    assert _english({source: work})[0].problems == []
+    assert (work / "subs_en.srt").read_text("utf-8").count("new ") == 4
+
+
 def test_half_a_translation_is_never_in_the_document(media, talk, tmp_path, monkeypatch):
     talk(5, "昨日は朝から雨だったので、今日は晴れて本当によかったと思います。")
     source, work, first, other = media("ep1.mp3"), tmp_path / "w", Quota(99), Quota(2)

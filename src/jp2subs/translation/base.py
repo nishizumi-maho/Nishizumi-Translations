@@ -38,8 +38,8 @@ class Context:
     def terms_for(self, lines: Sequence[str]) -> list[tuple[str, str]]:
         """Glossary entries that occur in *lines*; the rest would only distract."""
 
-        text = "\n".join(lines)
-        return [(source, target) for source, target in self.glossary if source and source in text]
+        text = "\n".join(map(bare, lines))
+        return [(source, target) for source, target in self.glossary if source and bare(source) in text]
 
 
 class Provider(Protocol):
@@ -81,6 +81,12 @@ def pause(seconds: float, is_cancelled: CancelCheck | None) -> None:
     while (left := until - time.monotonic()) > 0:
         check(is_cancelled)
         time.sleep(min(0.25, left))
+
+
+def bare(japanese: str) -> str:
+    """The words without spaces and line breaks, which mean nothing in Japanese."""
+
+    return "".join(japanese.split())
 
 
 def blank_safe(lines: Sequence[str]) -> tuple[list[str], list[int]]:

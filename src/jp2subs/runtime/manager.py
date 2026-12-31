@@ -357,6 +357,12 @@ class ComponentManager:
                 return item
         return None
 
+    def model_status(self, name: str) -> ComponentStatus | None:
+        """How the component that *name* stands for in the settings is doing."""
+
+        item = self._find_model(name)
+        return self.status(item.key) if item else None
+
     def _other_format(self, item: Component) -> Component | None:
         """The same model for the other engine, so a setting survives a new computer."""
 
